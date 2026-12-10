@@ -1,0 +1,87 @@
+#!/bin/bash
+# speakctl: control the speech queue of the speak plugin.
+# The worker does the commands. This script writes one command file into cmd/
+# and starts the worker if no worker runs. The worker reads cmd/ every 0.2 seconds.
+
+# Follow the symlink ~/.claude/speak/speakctl to the plugin scripts directory.
+src=$0
+while [ -L "$src" ]; do
+  dir=$(cd -P "$(dirname "$src")" && pwd)
+  src=$(readlink "$src")
+  case $src in /*) ;; *) src=$dir/$src ;; esac
+done
+here=$(cd -P "$(dirname "$src")" && pwd)
+. "$here/speak-lib.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: speakctl COMMAND
+
+  next            Stop the current message and play the next queued message.
+  back            Stop the current message and play the previous message again.
+                  Repeat to go further back.
+  skip            Stop the current message and skip all queued messages of its session.
+  pause [on|off]  Pause or resume. Without an argument, toggle.
+  resume          Same as "pause off".
+  clear           Stop the current message and delete all queued messages.
+  status [--json] Show the state, the current message, and the queue.
+EOF
+}
+
+send() {
+  speak_mkdirs
+  local name
+  name="$(speak_stamp)-$$"
+  printf '%s\n' "$*" > "$SPEAK_TMP/cmd.$name" && mv "$SPEAK_TMP/cmd.$name" "$SPEAK_CMDS/$name"
+  [ -f "$SPEAK_FLAG" ] || echo "speakctl: speech is off ($SPEAK_FLAG does not exist)." >&2
+  speak_ensure_worker
+}
+
+# Print the queue, the current job, and the state as one JSON object.
+status_json() {
+  local state=idle worker=false current=null files=() f
+  if speak_worker_alive; then
+    worker=true
+    [ -f "$SPEAK_STATE" ] && state=$(jq -r '.state // "idle"' "$SPEAK_STATE" 2>/dev/null)
+    f=$(jq -r '.current.file // empty' "$SPEAK_STATE" 2>/dev/null)
+    if [ -n "$f" ] && [ -f "$f" ]; then
+      current=$(jq -c --arg src "$(jq -r '.current.source' "$SPEAK_STATE")" \
+        '{time, session_id, repo, text, source: $src}' "$f" 2>/dev/null) || current=null
+    fi
+  fi
+  for f in "$SPEAK_QUEUE"/*.json; do [ -e "$f" ] && files+=("$f"); done
+  local queue='[]'
+  if [ ${#files[@]} -gt 0 ]; then
+    queue=$(jq -s -c 'map({time, session_id, repo, text})' "${files[@]}" 2>/dev/null) || queue='[]'
+  fi
+  local history=0
+  for f in "$SPEAK_PLAYED"/*.json; do [ -e "$f" ] && history=$((history + 1)); done
+  jq -n --arg state "$state" --argjson worker "$worker" --argjson current "${current:-null}" \
+    --argjson queue "$queue" --argjson history "$history" \
+    --argjson speech_on "$([ -f "$SPEAK_FLAG" ] && echo true || echo false)" \
+    '{state: $state, speech_on: $speech_on, worker: $worker, current: $current,
+      queue: $queue, history_count: $history}'
+}
+
+status_text() {
+  status_json | jq -r '
+    def short: (.text // "" | gsub("\\s+"; " ") | if length > 60 then .[0:60] + "..." else . end);
+    "state: \(.state)" + (if .speech_on then "" else " (speech is off)" end),
+    "current: " + (if .current then "[\(.current.repo)] \(.current | short)" else "none" end),
+    "queue: \(.queue | length)",
+    (.queue | to_entries[] | "  \(.key + 1). [\(.value.repo)] \(.value | short)")'
+}
+
+case ${1:-} in
+  next | back | skip | clear) send "$1" ;;
+  pause)
+    case ${2:-} in
+      "" | on | off) send pause ${2:-} ;;
+      *) usage >&2; exit 2 ;;
+    esac ;;
+  resume) send pause off ;;
+  status | list)
+    if [ "${2:-}" = --json ]; then status_json; else status_text; fi ;;
+  -h | --help | help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

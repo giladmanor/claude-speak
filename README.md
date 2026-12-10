@@ -3,17 +3,111 @@
 A Claude Code plugin. It reads Claude's replies aloud with the macOS `say` command.
 Speech is off by default. You turn it on and off when you tell Claude in plain words.
 
+The replies of all Claude Code sessions go into one queue. One worker reads the queue aloud,
+one reply at a time, in arrival order. A new reply does not cut off the reply that plays.
+
 ## Use
 
-- "Turn speech on" creates the flag file `~/.claude/speak-on`. Claude then reads each reply aloud.
-- "Turn speech off" removes the flag file and stops the current speech.
-- "Stop" or "be quiet" stops the current reply only.
-- "Is speech on?" tells you the status.
-- Claude keeps replies short while speech is on. The hook does not read code blocks aloud.
-- A new reply stops the previous reply if that reply is still in progress.
+Tell Claude what you want in plain words. The `speak` skill runs the related command.
 
-To use a different voice, set `CLAUDE_SAY_VOICE` before you start Claude Code.
-Run `say -v '?'` to see the voices.
+| You say | Result |
+|---|---|
+| "Turn speech on" | Creates the flag file `~/.claude/speak-on`. Claude then reads each reply aloud. |
+| "Turn speech off" | Removes the flag file, stops the current reply, and clears the queue. |
+| "Next" | Stops the current reply and plays the next reply in the queue. |
+| "Back" or "repeat" | Stops the current reply and plays the previous reply again. |
+| "Skip" | Stops the current reply and skips all queued replies of the same session. |
+| "Pause", "stop", or "be quiet" | Pauses the speech. |
+| "Resume" | Resumes the speech. |
+| "Clear the queue" | Stops the current reply and deletes all queued replies. |
+| "Is speech on?" | Tells you the status. |
+
+Claude keeps replies short while speech is on. The hook does not read code blocks aloud.
+
+When the repository of a reply is different from the repository of the reply before it,
+the worker first says "In <repo>." The first reply after the worker starts also gets this announcement.
+
+## The control command: speakctl
+
+You can also run the control command in a shell. The hook makes the symlink
+`~/.claude/speak/speakctl` to `scripts/speakctl` when it queues a reply.
+
+```
+speakctl next            # Stop the current reply. Play the next queued reply.
+speakctl back            # Stop the current reply. Play the previous reply again.
+speakctl skip            # Stop the current reply. Skip the queued replies of its session.
+speakctl pause [on|off]  # Pause or resume. Without an argument, toggle.
+speakctl resume          # Same as "pause off".
+speakctl clear           # Stop the current reply. Delete all queued replies.
+speakctl status [--json] # Show the state, the current reply, and the queue.
+```
+
+The meaning of each command:
+
+- **next**: The current reply goes to the history with the result `interrupted`.
+- **back**: The first `back` plays the newest reply in the history. Each new `back` goes one reply further back.
+  At the oldest reply, `back` plays that reply again.
+  If a queued reply played, that reply goes back to the start of the queue. It plays again after the replay.
+  After the replay, the worker continues with the queue.
+- **skip**: The worker uses the `session_id` of the current reply. The current reply and all queued replies with
+  that `session_id` go to the history with the result `skipped`. The history keeps them, so `back` can play them.
+  To delete them, change `cmd_skip` in `scripts/speak-worker.sh`.
+- **pause**: The worker stops `say`. Resume plays the current reply again from the start, with the repo announcement.
+  While the worker is paused, it does not start a new reply and it does not stop for idle time.
+  The `say` process cannot pause with `kill -STOP`: the audio continues in a different process.
+- **clear**: The current reply goes to the history with the result `interrupted`. The worker deletes all queued replies.
+  The history stays.
+- **next**, **back**, **skip**, and **clear** also end a pause.
+- **status**: Shows `playing`, `paused`, or `idle`, the current reply, and the queue (repo and the first 60 characters).
+  `status --json` gives one JSON object with the full text, for programs such as a user interface.
+
+## How it works
+
+1. The `Stop` hook (`scripts/speak.sh`) runs at the end of each reply. It removes code blocks and markdown symbols.
+2. The hook writes one JSON job to `~/.claude/speak/queue/`. It does not speak.
+3. If no worker runs, the hook starts the worker (`scripts/speak-worker.sh`) in the background.
+   The worker continues after the session ends.
+4. The worker plays the jobs one at a time. After a job, the worker moves it to `~/.claude/speak/played/`.
+5. The worker stops after 60 seconds with an empty queue.
+   It also stops when `~/.claude/speak-on` does not exist.
+
+A lock directory (`worker.lock`) makes sure that only one worker runs. The lock has the PID of the worker.
+If that PID is not a live worker, the next hook or `speakctl` call removes the stale lock and starts a new worker.
+
+`speakctl` does not change the queue. It writes a command file into `~/.claude/speak/cmd/`
+and starts the worker if no worker runs. The worker reads `cmd/` every 0.2 seconds, also while `say` speaks.
+
+## Files
+
+All files are in `~/.claude/speak/` (set `CLAUDE_SPEAK_DIR` to use a different directory).
+
+| File | Content |
+|---|---|
+| `queue/` | Jobs that wait. One JSON file for each reply: `time`, `session_id`, `repo`, `text`. The file names sort in arrival order. |
+| `current/` | The queued job that plays now. |
+| `played/` | The history: a maximum of 50 jobs. Each job also has `result` (`played`, `interrupted`, `skipped`, or `expired`) and `ended`. |
+| `cmd/` | Commands from `speakctl` that wait for the worker. |
+| `tmp/` | Files that are not complete. The scripts write here first, then move the file. |
+| `worker.lock/` | The worker lock. The file `pid` has the PID of the worker. |
+| `state.json` | The state of the worker. `speakctl status` reads it. |
+| `say.txt` | The text that `say` speaks now. |
+| `worker.log` | The log of the worker. |
+| `speakctl` | A symlink to `scripts/speakctl`. |
+
+## Environment variables
+
+Set these variables before you start Claude Code.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CLAUDE_SAY_VOICE` | the system voice | The voice for `say`. Run `say -v '?'` to see the voices. |
+| `CLAUDE_SAY_RATE` | the system rate | The speech rate in words per minute. |
+| `CLAUDE_SPEAK_MAX_AGE` | not set | The worker discards queued replies that are older than this number of seconds. They go to the history with the result `expired`. |
+| `CLAUDE_SPEAK_IDLE` | `60` | The worker stops after this number of seconds with an empty queue. |
+| `CLAUDE_SPEAK_DIR` | `~/.claude/speak` | The directory for the queue and the state files. |
+| `CLAUDE_SPEAK_FLAG` | `~/.claude/speak-on` | The flag file. Speech is on while this file exists. |
+
+The worker gets its environment from the hook or the `speakctl` call that starts it.
 
 ```
 export CLAUDE_SAY_VOICE=Samantha
@@ -43,8 +137,8 @@ A plugin cannot add permission rules. To stop the permission prompts, add these 
 ```json
 "Bash(touch ~/.claude/speak-on)",
 "Bash(rm -f ~/.claude/speak-on)",
-"Bash(pkill -x say)",
-"Bash(test -f ~/.claude/speak-on)"
+"Bash(test -f ~/.claude/speak-on)",
+"Bash(~/.claude/speak/speakctl:*)"
 ```
 
 ## Requirements
@@ -54,6 +148,9 @@ A plugin cannot add permission rules. To stop the permission prompts, add these 
 
 ## Parts
 
-- `hooks/hooks.json`: an async `Stop` hook that runs the script.
-- `scripts/speak.sh`: reads the last reply, removes code blocks and markdown symbols, and speaks the text.
-- `skills/speak/SKILL.md`: tells Claude how to turn speech on and off.
+- `hooks/hooks.json`: an async `Stop` hook that runs `scripts/speak.sh`.
+- `scripts/speak.sh`: removes code blocks and markdown symbols, queues the reply, and starts the worker.
+- `scripts/speak-worker.sh`: plays the queue, one reply at a time, and does the control commands.
+- `scripts/speakctl`: the control command.
+- `scripts/speak-lib.sh`: the paths, the lock, and other functions that the scripts share.
+- `skills/speak/SKILL.md`: tells Claude how to turn speech on and off, and how to control the queue.
