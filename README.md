@@ -3,7 +3,9 @@
 A Claude Code plugin. It reads Claude's replies aloud with the macOS `say` command.
 Speech is off by default. You turn it on and off when you tell Claude in plain words.
 
-The replies of all Claude Code sessions go into one queue. One worker reads the queue aloud,
+You can have many Claude Code sessions open at the same time. Without a queue, two replies
+can play at the same time, or a new reply can cut off the reply that plays.
+To prevent this, the replies of all sessions go into one queue. One worker reads the queue aloud,
 one reply at a time, in arrival order. A new reply does not cut off the reply that plays.
 
 ## Use
@@ -49,7 +51,7 @@ The meaning of each command:
   At the oldest reply, `back` plays that reply again.
   If a queued reply played, that reply goes back to the start of the queue. It plays again after the replay.
   After the replay, the worker continues with the queue.
-- **skip**: The worker uses the `session_id` of the current reply. The current reply and all queued replies with
+- **skip**: If no reply plays, `skip` does nothing. Else the worker uses the `session_id` of the current reply. The current reply and all queued replies with
   that `session_id` go to the history with the result `skipped`. The history keeps them, so `back` can play them.
   To delete them, change `cmd_skip` in `scripts/speak-worker.sh`.
 - **pause**: The worker stops `say`. Resume plays the current reply again from the start, with the repo announcement.
@@ -60,6 +62,34 @@ The meaning of each command:
 - **next**, **back**, **skip**, and **clear** also end a pause.
 - **status**: Shows `playing`, `paused`, or `idle`, the current reply, and the queue (repo and the first 60 characters).
   `status --json` gives one JSON object with the full text, for programs such as a user interface.
+
+## Controls
+
+The plugin also has a mod (`hooks/register.tsx`). The mod shows the speech queue in each interactive session.
+
+- **The band above the prompt** shows one line, for example:
+  `🔊 billing-api · "The tests pass now…" · 2 queued  [ ⏮ ] [ ⏯ ] [ ⏭ ] [ skip ] [ clear ]`.
+  When the worker is paused, the line starts with `⏸ paused`.
+  The band is hidden when speech is off, or when the queue is idle and empty.
+- **The buttons** run `speakctl back`, `pause`, `next`, `skip`, and `clear`.
+  In the fullscreen terminal and in the desktop app, click a button.
+  You can also press ctrl+x tab to focus the band. Then press a hotkey: `b` (back), `p` (pause), `n` (next), `s` (skip), or `c` (clear).
+  Press Esc to go back to the prompt.
+- **The status line** shows a short form, for example `🔊 billing-api · 2 queued` or `⏸ 2 queued`.
+- **The command `/speak-queue`** shows the state, the current reply, and the queue.
+
+- **Collapse the band**: press ctrl+x ctrl+a. Press it again to show the band.
+
+The mod reads `speakctl status --json` one time each second while the queue has replies.
+While the queue is idle, the mod looks only at the `queue/` and `current/` directories each second.
+In that state, it runs `speakctl` one time each 10 seconds. When speech is off, the mod does not run `speakctl`.
+
+The poll starts when the session starts. The band also starts the poll when the poll does not run,
+for example after `/reload-plugins` or after the engine stopped the timer.
+If no status is stored yet, the band reads the status one time before it draws.
+
+After you install or update the plugin, run `/reload-plugins` in each open session.
+Without it, a session that was open before does not show the controls.
 
 ## How it works
 
@@ -129,10 +159,22 @@ From a shell:
 claude plugin install speak --marketplace giladmanor/claude-speak
 ```
 
+Then run `/reload-plugins` in each open session.
+
+## Update
+
+From a shell:
+
+```
+claude plugin update speak@claude-speak
+```
+
+Then run `/reload-plugins` in each open session.
+
 ## Permissions (optional)
 
 A plugin cannot add permission rules. To stop the permission prompts, add these rules to
-`permissions.allow` in `~/.claude/settings.json`:
+`permissions.allow` in `~/.claude/settings.json`. The rules agree with the commands that the skill runs:
 
 ```json
 "Bash(touch ~/.claude/speak-on)",
@@ -141,16 +183,33 @@ A plugin cannot add permission rules. To stop the permission prompts, add these 
 "Bash(~/.claude/speak/speakctl:*)"
 ```
 
+The last rule applies when the skill uses the symlink `~/.claude/speak/speakctl`.
+The hook makes this symlink when it queues the first reply. Before that, the skill runs
+`scripts/speakctl` in the plugin directory, and Claude Code asks for permission.
+
 ## Requirements
 
-- macOS (the plugin uses `say`)
-- `jq`
+- macOS (the plugin uses `say`).
+- `jq`.
+- For the controls: a Claude Code version with mods.
+  Without mods, the queue, the worker, `speakctl`, and the skill work, but the band,
+  the status line entry, and `/speak-queue` do not show.
+
+## Known limits
+
+- Pause does not pause the audio. It stops `say`, because `say` cannot pause.
+  Resume plays the current reply again from the start.
+- The band can show a change up to 1 second late.
+  While the queue is idle, the band can show a change up to 10 seconds late.
 
 ## Parts
 
-- `hooks/hooks.json`: an async `Stop` hook that runs `scripts/speak.sh`.
+- `hooks/hooks.json`: an async `Stop` hook that runs `scripts/speak.sh`, and the mod module `register.tsx`.
 - `scripts/speak.sh`: removes code blocks and markdown symbols, queues the reply, and starts the worker.
 - `scripts/speak-worker.sh`: plays the queue, one reply at a time, and does the control commands.
 - `scripts/speakctl`: the control command.
 - `scripts/speak-lib.sh`: the paths, the lock, and other functions that the scripts share.
 - `skills/speak/SKILL.md`: tells Claude how to turn speech on and off, and how to control the queue.
+- `hooks/register.tsx`: the mod. It shows the band, the status line entry, and `/speak-queue`.
+- `types/index.d.ts`: the state contract of the mod.
+- `tests/controls.test.tsx`: the tests of the mod. Run `claude plugin test .`.
