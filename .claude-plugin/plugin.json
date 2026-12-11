@@ -1,6 +1,6 @@
 {
   "name": "speak",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Reads Claude's replies aloud with the macOS say command, from a queue that one worker plays, while speech is on. Shows the queue and its controls above the prompt",
   "types": "./types/index.d.ts"
 }
