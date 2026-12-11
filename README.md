@@ -29,6 +29,48 @@ Claude keeps replies short while speech is on. The hook does not read code block
 When the repository of a reply is different from the repository of the reply before it,
 the worker first says "In <repo>." The first reply after the worker starts also gets this announcement.
 
+## Start sound
+
+The worker plays a short sound before each reply. The sound comes before the repo announcement.
+The worker also plays the sound before a reply that `back` plays again, and before a reply that plays after a resume.
+
+The plugin includes a default sound: `sounds/chirp.wav` (a chirp of 0.25 seconds).
+The worker finds the sound in this order:
+
+1. The environment variable `CLAUDE_SPEAK_SOUND`, if it is set. An empty value (`CLAUDE_SPEAK_SOUND=`) turns the sound off.
+2. The first line of the file `~/.claude/speak/sound`, if the file exists. The value `none` or `off` turns the sound off.
+3. The default sound `sounds/chirp.wav` in the plugin directory.
+
+To use a different sound, write the path of an audio file on the first line of the file `~/.claude/speak/sound`.
+The path can start with `~`. Example:
+
+```
+echo '~/Music/ding.wav' > ~/.claude/speak/sound
+```
+
+To turn the sound off, write `none` in the file:
+
+```
+echo none > ~/.claude/speak/sound
+```
+
+To use the default sound again, remove the file `~/.claude/speak/sound`.
+If the audio file does not exist, the worker does not play a sound, and it writes one line to `worker.log`.
+The worker reads the setting before each reply, so a change to the file has an effect at the next reply.
+
+The speech starts immediately after the sound. `say` needs about 1.5 seconds to start, so the worker does not
+play the sound and then start `say`. With a sound, the worker does these steps for each reply:
+
+1. `say -o` renders the text to a temporary WAV file. The voice and the rate are the same as for `say`.
+2. `afconvert` changes the sound to the same WAV format (16-bit, 44100 Hz, mono).
+3. The worker joins the sound and the speech into one WAV file.
+4. `afplay` plays that file.
+
+The four steps run in one child process. The worker keeps the PID of that process, so `next`, `back`, `skip`,
+`pause`, `clear`, and "Turn speech off" stop it at once, in each step.
+The worker deletes the temporary files in `tmp/` when the reply ends or stops.
+If a step fails, the worker speaks the reply with `say`, without the sound.
+
 ## The control command: speakctl
 
 You can also run the control command in a shell. The hook makes the symlink
@@ -54,7 +96,7 @@ The meaning of each command:
 - **skip**: If no reply plays, `skip` does nothing. Else the worker uses the `session_id` of the current reply. The current reply and all queued replies with
   that `session_id` go to the history with the result `skipped`. The history keeps them, so `back` can play them.
   To delete them, change `cmd_skip` in `scripts/speak-worker.sh`.
-- **pause**: The worker stops `say`. Resume plays the current reply again from the start, with the repo announcement.
+- **pause**: The worker stops `say` (or `afplay`). Resume plays the current reply again from the start, with the repo announcement.
   While the worker is paused, it does not start a new reply and it does not stop for idle time.
   The `say` process cannot pause with `kill -STOP`: the audio continues in a different process.
 - **clear**: The current reply goes to the history with the result `interrupted`. The worker deletes all queued replies.
@@ -105,7 +147,7 @@ A lock directory (`worker.lock`) makes sure that only one worker runs. The lock 
 If that PID is not a live worker, the next hook or `speakctl` call removes the stale lock and starts a new worker.
 
 `speakctl` does not change the queue. It writes a command file into `~/.claude/speak/cmd/`
-and starts the worker if no worker runs. The worker reads `cmd/` every 0.2 seconds, also while `say` speaks.
+and starts the worker if no worker runs. The worker reads `cmd/` every 0.2 seconds, also while a reply plays.
 
 ## Files
 
@@ -117,10 +159,11 @@ All files are in `~/.claude/speak/` (set `CLAUDE_SPEAK_DIR` to use a different d
 | `current/` | The queued job that plays now. |
 | `played/` | The history: a maximum of 50 jobs. Each job also has `result` (`played`, `interrupted`, `skipped`, or `expired`) and `ended`. |
 | `cmd/` | Commands from `speakctl` that wait for the worker. |
-| `tmp/` | Files that are not complete. The scripts write here first, then move the file. |
+| `tmp/` | Files that are not complete. The scripts write here first, then move the file. With a start sound, also the temporary audio files of the current reply. |
 | `worker.lock/` | The worker lock. The file `pid` has the PID of the worker. |
-| `state.json` | The state of the worker. `speakctl status` reads it. |
+| `state.json` | The state of the worker. `speakctl status` reads it. `play_pid` is the PID of the child process that plays now. |
 | `say.txt` | The text that `say` speaks now. |
+| `sound` | Optional. The path of the start sound, on the first line, or `none` (no sound). If the file does not exist, the worker uses the default sound of the plugin. |
 | `worker.log` | The log of the worker. |
 | `speakctl` | A symlink to `scripts/speakctl`. |
 
@@ -134,6 +177,7 @@ Set these variables before you start Claude Code.
 | `CLAUDE_SAY_RATE` | the system rate | The speech rate in words per minute. |
 | `CLAUDE_SPEAK_MAX_AGE` | not set | The worker discards queued replies that are older than this number of seconds. They go to the history with the result `expired`. |
 | `CLAUDE_SPEAK_IDLE` | `60` | The worker stops after this number of seconds with an empty queue. |
+| `CLAUDE_SPEAK_SOUND` | not set | The path of the start sound. If it is not set, the worker reads the file `sound`, else it uses `sounds/chirp.wav`. An empty value turns the sound off. |
 | `CLAUDE_SPEAK_DIR` | `~/.claude/speak` | The directory for the queue and the state files. |
 | `CLAUDE_SPEAK_FLAG` | `~/.claude/speak-on` | The flag file. Speech is on while this file exists. |
 
@@ -189,7 +233,7 @@ The hook makes this symlink when it queues the first reply. Before that, the ski
 
 ## Requirements
 
-- macOS (the plugin uses `say`).
+- macOS (the plugin uses `say`; the start sound also uses `afplay`, `afconvert`, and `perl`, which are part of macOS).
 - `jq`.
 - For the controls: a Claude Code version with mods.
   Without mods, the queue, the worker, `speakctl`, and the skill work, but the band,
@@ -199,6 +243,9 @@ The hook makes this symlink when it queues the first reply. Before that, the ski
 
 - Pause does not pause the audio. It stops `say`, because `say` cannot pause.
   Resume plays the current reply again from the start.
+- With a start sound, `say -o` must render all of the text before the sound plays.
+  A short reply waits about 1.5 to 2 seconds. A long reply waits longer, for example about 4 seconds for 18 seconds of speech.
+  Without a sound, `say` also needs about 1.5 seconds to start.
 - The band can show a change up to 1 second late.
   While the queue is idle, the band can show a change up to 10 seconds late.
 
@@ -209,6 +256,7 @@ The hook makes this symlink when it queues the first reply. Before that, the ski
 - `scripts/speak-worker.sh`: plays the queue, one reply at a time, and does the control commands.
 - `scripts/speakctl`: the control command.
 - `scripts/speak-lib.sh`: the paths, the lock, and other functions that the scripts share.
+- `sounds/chirp.wav`: the default start sound (16-bit, 44100 Hz, mono, 0.25 seconds).
 - `skills/speak/SKILL.md`: tells Claude how to turn speech on and off, and how to control the queue.
 - `hooks/register.tsx`: the mod. It shows the band, the status line entry, and `/speak-queue`.
 - `types/index.d.ts`: the state contract of the mod.
