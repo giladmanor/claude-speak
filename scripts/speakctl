@@ -25,6 +25,14 @@ Usage: speakctl COMMAND
   resume          Same as "pause off".
   clear           Stop the current message and delete all queued messages.
   status [--json] Show the state, the current message, and the queue.
+  output [stream|file]
+                  Set the output mode. Without an argument, show the mode.
+                  stream: play the speech on this Mac (the default).
+                  file: render one WAV file for each message and give it to the player.
+  player [COMMAND...|--reset]
+                  Set the player command for file output. The worker adds the path
+                  of the WAV file as the last argument. Without an argument, show
+                  the command. --reset sets the default (afplay).
 EOF
 }
 
@@ -59,8 +67,15 @@ status_json() {
   jq -n --arg state "$state" --argjson worker "$worker" --argjson current "${current:-null}" \
     --argjson queue "$queue" --argjson history "$history" \
     --argjson speech_on "$([ -f "$SPEAK_FLAG" ] && echo true || echo false)" \
+    --arg output "$(speak_output)" --arg player "$(speak_player)" \
     '{state: $state, speech_on: $speech_on, worker: $worker, current: $current,
-      queue: $queue, history_count: $history}'
+      queue: $queue, history_count: $history, output: $output, player: $player}'
+}
+
+# Write VALUE to the setting file NAME in SPEAK_DIR (atomic).
+write_setting() {
+  speak_mkdirs
+  printf '%s\n' "$2" > "$SPEAK_TMP/$1.$$" && mv -f "$SPEAK_TMP/$1.$$" "$SPEAK_DIR/$1"
 }
 
 status_text() {
@@ -68,6 +83,7 @@ status_text() {
     def short: (.text // "" | gsub("\\s+"; " ") | if length > 60 then .[0:60] + "..." else . end);
     "state: \(.state)" + (if .speech_on then "" else " (speech is off)" end),
     "current: " + (if .current then "[\(.current.repo)] \(.current | short)" else "none" end),
+    "output: \(.output)" + (if .output == "file" then " (player: \(.player))" else "" end),
     "queue: \(.queue | length)",
     (.queue | to_entries[] | "  \(.key + 1). [\(.value.repo)] \(.value | short)")'
 }
@@ -82,6 +98,19 @@ case ${1:-} in
   resume) send pause off ;;
   status | list)
     if [ "${2:-}" = --json ]; then status_json; else status_text; fi ;;
+  output)
+    case ${2:-} in
+      "") speak_output ;;
+      stream | file) write_setting output "$2"; echo "output: $2" ;;
+      *) usage >&2; exit 2 ;;
+    esac ;;
+  player)
+    shift
+    case ${1:-} in
+      "") speak_player ;;
+      --reset) rm -f "$SPEAK_DIR/player"; echo "player: $(speak_player)" ;;
+      *) write_setting player "$*"; echo "player: $*" ;;
+    esac ;;
   -h | --help | help) usage ;;
   *) usage >&2; exit 2 ;;
 esac

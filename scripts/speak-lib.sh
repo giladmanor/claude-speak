@@ -14,7 +14,24 @@ SPEAK_CMDS=$SPEAK_DIR/cmd         # control commands from speakctl
 SPEAK_LOCK=$SPEAK_DIR/worker.lock # mkdir lock; the file "pid" in it has the worker PID
 SPEAK_STATE=$SPEAK_DIR/state.json # state that the worker writes for speakctl status
 SPEAK_LOG=$SPEAK_DIR/worker.log
+SPEAK_CACHE=$SPEAK_DIR/cache      # cached intro files (start sound + "In <repo>.")
+SPEAK_LAST=$SPEAK_DIR/last        # end time and repo of the last speech, for the intro rule
 SPEAK_HISTORY_MAX=50
+
+# Print the output mode: "stream" or "file". The file output wins over CLAUDE_SPEAK_OUTPUT.
+# Thus speakctl output changes the mode also for a worker that has a different environment.
+speak_output() {
+  local v=${CLAUDE_SPEAK_OUTPUT:-}
+  [ -f "$SPEAK_DIR/output" ] && read -r v < "$SPEAK_DIR/output"
+  case $v in file) echo file ;; *) echo stream ;; esac
+}
+
+# Print the player command for file output. The file player wins over CLAUDE_SPEAK_PLAYER.
+speak_player() {
+  local v=${CLAUDE_SPEAK_PLAYER:-}
+  [ -f "$SPEAK_DIR/player" ] && read -r v < "$SPEAK_DIR/player"
+  printf '%s\n' "${v:-afplay}"
+}
 
 # Find the directory of the scripts. Follow symlinks (speakctl can be a symlink).
 speak_script_dir() {

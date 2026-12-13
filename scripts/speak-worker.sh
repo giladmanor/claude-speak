@@ -5,24 +5,39 @@
 # Control channel: speakctl writes one file for each command into cmd/.
 # The worker polls cmd/ every 0.2 seconds, also while a job plays, so a command takes effect quickly.
 #
-# Start sound: if a sound is set, the worker plays it before each job.
-# To prevent a gap between the sound and the speech, one child process does these steps:
-#   1. say renders the text to a WAV file (say -o).
-#   2. afconvert changes the sound to the same WAV format.
-#   3. join_wav puts the sound and the speech into one WAV file.
-#   4. afplay plays that file (exec, so the PID of the child does not change).
-# Without a sound, the child is say, as before. The worker keeps the PID of the child in play_pid.
+# The intro: the start sound, then "In <repo>.", in one cached WAV file for each repo (cache/).
+# The worker plays the intro only when the repo is different from the repo of the last speech,
+# or when the last speech ended more than CLAUDE_SPEAK_INTRO_GAP seconds ago (the file "last").
+#
+# Output "stream" (the default): afplay plays the intro, and say -f speaks the text.
+# say needs some time before its first audio (SAY_LATENCY). Thus the worker starts say after this delay:
+#   delay = max(0, intro length + AFPLAY_LATENCY - SAY_LATENCY + MARGIN)
+# Then the speech starts immediately after the intro, and the two do not overlap.
+# If the intro is not in the cache yet, the worker plays only the start sound, adds "In <repo>."
+# to the say text, and makes the cached intro in the background for the next time.
+#
+# Output "file": the worker renders the intro and the full text into one WAV file.
+# Then it runs the player command with the path of that file as the last argument.
+#
+# Each job plays in one child process with its own process group (play_pid = the group ID).
+# A command stops all processes of the group at once: afplay, the delay, say, or the player.
 # Only the worker changes queue/, current/, and played/ (the hook only adds to queue/).
 #
 # Environment:
-#   CLAUDE_SAY_VOICE      voice for say (optional)
-#   CLAUDE_SAY_RATE       words per minute for say (optional)
-#   CLAUDE_SPEAK_MAX_AGE  discard queued jobs older than this number of seconds (optional)
-#   CLAUDE_SPEAK_IDLE     seconds with an empty queue before the worker exits (default 60)
-#   CLAUDE_SPEAK_SOUND    audio file to play before each job (optional). If it is not set,
-#                         the worker reads the path from the file sound in the speak directory.
-#                         If that file does not exist, the worker uses the bundled sounds/chirp.wav.
-#                         An empty value turns the sound off.
+#   CLAUDE_SAY_VOICE           voice for say (optional)
+#   CLAUDE_SAY_RATE            words per minute for say (optional)
+#   CLAUDE_SPEAK_MAX_AGE       discard queued jobs older than this number of seconds (optional)
+#   CLAUDE_SPEAK_IDLE          seconds with an empty queue before the worker exits (default 60)
+#   CLAUDE_SPEAK_SOUND         start sound (optional). If it is not set, the worker reads the path from
+#                              the file sound in the speak directory. If that file does not exist,
+#                              the worker uses the bundled sounds/chirp.wav. An empty value = no sound.
+#   CLAUDE_SPEAK_INTRO_GAP     seconds of silence after which the intro plays again (default 60)
+#   CLAUDE_SPEAK_SAY_LATENCY   milliseconds from the start of say to its first audio (default 1450)
+#   CLAUDE_SPEAK_AFPLAY_LATENCY milliseconds from the start of afplay to its first audio (default 200)
+#   CLAUDE_SPEAK_MARGIN        milliseconds of safety between the intro and the speech (default 150)
+#   CLAUDE_SPEAK_OUTPUT        "stream" or "file", if the file output does not exist (default stream)
+#   CLAUDE_SPEAK_PLAYER        player command for file output, if the file player does not exist
+#                              (default afplay)
 
 here=$(cd -P "$(dirname "$0")" && pwd)
 . "$here/speak-lib.sh"
@@ -33,21 +48,27 @@ DEFAULT_SOUND=$(cd -P "$here/.." && pwd)/sounds/chirp.wav
 POLL=0.2
 IDLE_LIMIT=${CLAUDE_SPEAK_IDLE:-60}
 MAX_AGE=${CLAUDE_SPEAK_MAX_AGE:-}
+INTRO_GAP=${CLAUDE_SPEAK_INTRO_GAP:-60}
+SAY_LATENCY=${CLAUDE_SPEAK_SAY_LATENCY:-1450}
+AFPLAY_LATENCY=${CLAUDE_SPEAK_AFPLAY_LATENCY:-200}
+MARGIN=${CLAUDE_SPEAK_MARGIN:-150}
+CACHE_MAX=50                  # the number of intro files that the cache keeps
+WAV_FORMAT=LEI16@44100        # the format of all rendered audio (16-bit, 44100 Hz)
 
 speak_mkdirs
+mkdir -p "$SPEAK_CACHE"
 speak_lock_acquire || exit 0
 
 cur=          # path of the job that plays now (in current/ or in played/)
 cur_src=      # "queue" or "history"
 cur_repo=
 cur_session=
-play_pid=     # PID of the child that plays the current job (say, or the render-and-afplay process)
+play_pid=     # PID of the child that plays the current job; also its process group ID
 paused=0
-last_repo=    # repo of the last job that the worker played; empty, so the first job gets an announcement
-announce=0    # 1 = announce the repo also if it did not change (after a resume)
 state_line=
 sound_warned= # the missing sound file that the log already shows
 play_count=0  # number of jobs that this worker started; gives each job its own temporary file names
+say_args=()   # the voice and rate options for say
 
 log() { printf '%s worker[%s]: %s\n' "$(date '+%F %T')" $$ "$*" >&2; }
 
@@ -63,18 +84,26 @@ write_state() {
     --arg file "$cur" --arg source "$cur_src" \
     '{state: $state, worker_pid: $pid,
       play_pid: (if $play_pid == "" then null else ($play_pid | tonumber) end),
+      play_pgid: (if $play_pid == "" then null else ($play_pid | tonumber) end),
       current: (if $file == "" then null else {file: $file, source: $source} end)}' \
     > "$SPEAK_TMP/state.$$" && mv -f "$SPEAK_TMP/state.$$" "$SPEAK_STATE"
 }
 
-# Stop the child that plays (say, say -o, or afplay), and delete its temporary audio files.
+# Record the end of a speech: the time (seconds) and the repo. The intro rule uses this file.
+# The file stays when the worker stops, so the rule also works after a restart.
+write_last() {
+  printf '%s\t%s\n' "$(date +%s)" "$1" > "$SPEAK_TMP/last.$$" && mv -f "$SPEAK_TMP/last.$$" "$SPEAK_LAST"
+}
+
+# Stop the child that plays, and all processes in its group. Delete its temporary audio files.
 stop_play() {
   if [ -n "$play_pid" ]; then
-    kill "$play_pid" 2>/dev/null
+    kill -TERM -- -"$play_pid" 2>/dev/null || kill "$play_pid" 2>/dev/null
     wait "$play_pid" 2>/dev/null
     play_pid=
+    write_last "$cur_repo"
   fi
-  rm -f "$SPEAK_TMP/play.$$".*.wav
+  rm -f "$SPEAK_TMP/play.$$".*
 }
 
 # Delete the oldest history items, so that a maximum of SPEAK_HISTORY_MAX items stay.
@@ -169,6 +198,7 @@ find_sound() {
 }
 
 # Join WAV files with the same format into one WAV file: join_wav OUT IN...
+# Print the length of OUT in milliseconds.
 join_wav() {
   perl -e '
     my ($out, @in) = @ARGV;
@@ -194,46 +224,165 @@ join_wav() {
     print $o "RIFF", pack("V", 20 + length($fmt) + length($pcm)), "WAVE",
       "fmt ", pack("V", length $fmt), $fmt, "data", pack("V", length $pcm), $pcm;
     close $o or die "$out: $!\n";
+    my $rate = unpack("V", substr($fmt, 8, 4)) || 1;
+    printf "%d\n", length($pcm) * 1000 / $rate;
   ' "$@"
 }
 
-start_say() {
-  local text
-  text=$(jq -r '.text // ""' "$cur" 2>/dev/null)
-  if [ -n "$cur_repo" ] && { [ "$cur_repo" != "$last_repo" ] || [ "$announce" = 1 ]; }; then
-    text="In $cur_repo.
-$text"
+# Set say_args to the voice and rate options. Set voice_key to the voice (or the system voice) and the rate.
+set_voice() {
+  say_args=()
+  [ -n "$CLAUDE_SAY_VOICE" ] && say_args+=(-v "$CLAUDE_SAY_VOICE")
+  [ -n "$CLAUDE_SAY_RATE" ] && say_args+=(-r "$CLAUDE_SAY_RATE")
+  local v=$CLAUDE_SAY_VOICE
+  [ -n "$v" ] || v="system:$(defaults read com.apple.speech.voice.prefs SelectedVoiceName 2>/dev/null)"
+  voice_key="$v|${CLAUDE_SAY_RATE:-}"
+}
+
+ms_to_s() { printf '%d.%03d' $(($1 / 1000)) $(($1 % 1000)); }
+
+# Print the cache path (without the extension) of the intro for REPO and SOUND.
+# The key has the repo, the voice, the rate, and the sound path and time stamp. A change gives a new file.
+intro_base() {
+  local repo=$1 snd=$2 mtime= h
+  [ -n "$snd" ] && mtime=$(stat -f %m "$snd" 2>/dev/null)
+  h=$(printf 'v1\n%s\n%s\n%s\n%s\n' "$repo" "$voice_key" "$snd" "$mtime" | shasum | cut -c1-16)
+  printf '%s/intro-%s' "$SPEAK_CACHE" "$h"
+}
+
+# Make the intro file BASE.wav and its length in BASE.ms: build_intro BASE REPO SOUND.
+# The sound comes first, then "In REPO.". The function writes to tmp/ first, then moves the files.
+build_intro() {
+  local base=$1 repo=$2 snd=$3 t parts=() ms
+  t="$SPEAK_TMP/intro.$$.$RANDOM"
+  if [ -n "$snd" ]; then
+    afconvert -f WAVE -d "$WAV_FORMAT" -c 1 "$snd" "$t.sound.wav" 2>/dev/null || { rm -f "$t".*; return 1; }
+    parts+=("$t.sound.wav")
   fi
-  last_repo=$cur_repo
-  announce=0
-  printf '%s\n' "$text" > "$SPEAK_DIR/say.txt"
-  local sound base
+  if [ -n "$repo" ]; then
+    say "${say_args[@]}" --file-format=WAVE --data-format="$WAV_FORMAT" -o "$t.repo.wav" "In $repo." ||
+      { rm -f "$t".*; return 1; }
+    parts+=("$t.repo.wav")
+  fi
+  ms=$(join_wav "$t.wav" "${parts[@]}") || { rm -f "$t".*; return 1; }
+  echo "$ms" > "$t.ms"
+  mv -f "$t.ms" "$base.ms" && mv -f "$t.wav" "$base.wav"
+  rm -f "$t".*
+  # Keep the newest CACHE_MAX intro files.
+  ls -t "$SPEAK_CACHE"/intro-*.wav 2>/dev/null | tail -n +$((CACHE_MAX + 1)) | while read -r f; do
+    rm -f "$f" "${f%.wav}.ms"
+  done
+}
+
+# Make the intro in the background, if no other process makes it now.
+# Wait SAY_LATENCY first: a render at the same time as the start of say makes say start later.
+build_intro_bg() {
+  local base=$1
+  mkdir "$base.lock" 2>/dev/null || {
+    # A lock older than 60 seconds is stale.
+    [ $(( $(date +%s) - $(stat -f %m "$base.lock" 2>/dev/null || echo 0) )) -gt 60 ] || return 0
+  }
+  (
+    sleep "$(ms_to_s "$SAY_LATENCY")"
+    build_intro "$@" || log "intro render failed: $2"
+    rmdir "$base.lock" 2>/dev/null
+  ) < /dev/null &
+}
+
+# Return 0 if the job must start with the intro.
+# The rule: the repo is different from the repo of the last speech, or the last speech ended
+# more than INTRO_GAP seconds ago, or there is no record of a last speech.
+intro_wanted() {
+  local line t repo
+  [ -f "$SPEAK_LAST" ] || return 0
+  IFS= read -r line < "$SPEAK_LAST"
+  t=${line%%$'\t'*}
+  repo=${line#*$'\t'}
+  case $t in '' | *[!0-9]*) return 0 ;; esac
+  [ "$repo" != "$1" ] && return 0
+  [ $(( $(date +%s) - t )) -gt "$INTRO_GAP" ]
+}
+
+# Start the child that plays the current job. The child gets its own process group (set -m).
+start_play() {
+  local text intro= intro_ms=0 base wbase output player want=0 fast=0 delay=0
+  text=$(jq -r '.text // ""' "$cur" 2>/dev/null)
+  find_sound
+  set_voice
+  output=$(speak_output)
+  player=$(speak_player)
   play_count=$((play_count + 1))
   base="$SPEAK_TMP/play.$$.$play_count"
-  find_sound
-  if [ -z "$sound" ]; then
-    say ${CLAUDE_SAY_VOICE:+-v "$CLAUDE_SAY_VOICE"} ${CLAUDE_SAY_RATE:+-r "$CLAUDE_SAY_RATE"} \
-      -f "$SPEAK_DIR/say.txt" &
-    play_pid=$!
-  else
-    # The child renders first, then plays the sound and the speech as one file. Thus no gap occurs.
-    # On TERM, the child stops the say -o process and exits. After exec, TERM stops afplay.
-    (
-      trap 'kill $c 2>/dev/null; wait $c 2>/dev/null; exit 1' TERM
-      say ${CLAUDE_SAY_VOICE:+-v "$CLAUDE_SAY_VOICE"} ${CLAUDE_SAY_RATE:+-r "$CLAUDE_SAY_RATE"} \
-        -f "$SPEAK_DIR/say.txt" --file-format=WAVE --data-format=LEI16@44100 -o "$base.speech.wav" &
-      c=$!
-      if wait $c && afconvert -f WAVE -d LEI16@44100 -c 1 "$sound" "$base.sound.wav" &&
-        join_wav "$base.all.wav" "$base.sound.wav" "$base.speech.wav"; then
-        exec afplay "$base.all.wav"
-      fi
-      log "render failed; speak without the sound"
-      exec say ${CLAUDE_SAY_VOICE:+-v "$CLAUDE_SAY_VOICE"} ${CLAUDE_SAY_RATE:+-r "$CLAUDE_SAY_RATE"} \
-        -f "$SPEAK_DIR/say.txt"
-    ) &
-    play_pid=$!
+
+  if { [ -n "$sound" ] || [ -n "$cur_repo" ]; } && intro_wanted "$cur_repo"; then
+    want=1
+    wbase=$(intro_base "$cur_repo" "$sound")
+    if [ -f "$wbase.wav" ] && [ -f "$wbase.ms" ]; then
+      intro=$wbase.wav
+      read -r intro_ms < "$wbase.ms"
+      touch "$intro" "$wbase.ms"
+    fi
   fi
-  log "play $(basename "$cur") ($cur_src, pid=$play_pid${sound:+, sound}): $(printf "%s" "$text" | tr "\n" " " | cut -c1-50)"
+  # Record the repo now. A command or the end of the job writes the end time again.
+  write_last "$cur_repo"
+  printf '%s\n' "$text" > "$base.txt"
+  cp -f "$base.txt" "$SPEAK_DIR/say.txt"
+
+  set -m
+  if [ "$output" = file ]; then
+    # Render the intro (if necessary) and the text into one WAV file. Then run the player.
+    (
+      parts=()
+      if [ "$want" = 1 ]; then
+        if [ -z "$intro" ]; then
+          build_intro "$wbase" "$cur_repo" "$sound" && intro=$wbase.wav
+        fi
+        [ -n "$intro" ] && parts+=("$intro")
+      fi
+      if say "${say_args[@]}" --file-format=WAVE --data-format="$WAV_FORMAT" -o "$base.speech.wav" \
+        -f "$base.txt" && join_wav "$base.all.wav" "${parts[@]}" "$base.speech.wav" > /dev/null; then
+        rm -f "$base.speech.wav"
+        /bin/bash -c "$player \"\$1\"" speak-player "$base.all.wav" < /dev/null >&2 ||
+          log "player failed: $player"
+      else
+        log "render failed"
+      fi
+      rm -f "$base".*
+    ) &
+  else
+    if [ "$want" = 1 ] && [ -z "$intro" ]; then
+      # The intro is not in the cache. Do not wait for a render: play only the sound now,
+      # and add the repo to the text. Make the cached intro for the next time.
+      fast=1
+      [ -n "$cur_repo" ] && printf 'In %s.\n%s\n' "$cur_repo" "$text" > "$base.txt"
+      build_intro_bg "$wbase" "$cur_repo" "$sound"
+      [ -n "$sound" ] && intro=$sound
+      intro_ms=0
+    fi
+    if [ -n "$intro" ] && [ "$fast" = 0 ]; then
+      delay=$(( intro_ms + AFPLAY_LATENCY - SAY_LATENCY + MARGIN ))
+      [ "$delay" -lt 0 ] && delay=0
+    fi
+    (
+      if [ -n "$intro" ]; then afplay "$intro" & fi
+      if [ "$delay" -gt 0 ]; then sleep "$(ms_to_s "$delay")"; fi
+      say "${say_args[@]}" -f "$base.txt"
+      wait
+      rm -f "$base".*
+    ) &
+  fi
+  play_pid=$!
+  set +m
+
+  local how=no
+  if [ "$want" = 1 ]; then
+    how=yes
+    [ "$output" = stream ] && { [ "$fast" = 1 ] && how=fast || how=${intro_ms}ms; }
+  fi
+  how="$output, intro=$how"
+  [ "$output" = stream ] && how="$how, delay=${delay}ms"
+  [ "$output" = file ] && how="$how, player=$player"
+  log "play $(basename "$cur") ($cur_src, pid=$play_pid, $how): $(printf "%s" "$text" | tr "\n" " " | cut -c1-50)"
 }
 
 # Print the history file that comes before the file NAME (or the newest one if NAME is empty).
@@ -263,7 +412,6 @@ cmd_back() {
   paused=0
   drop_cur requeue
   load_cur "$target" history
-  announce=1
 }
 
 cmd_skip() {
@@ -295,7 +443,6 @@ cmd_pause() {
     stop_play
   else
     paused=0
-    announce=1
   fi
 }
 
@@ -342,17 +489,22 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 0' TERM INT
 
-# A worker that was killed (kill -9) can leave its player process. Stop that process.
-# The player is say, afplay, or a subshell of the old worker (while say -o renders).
-# Older workers wrote say_pid.
+# A worker that was killed (kill -9) can leave its player processes. Stop them.
+# Version 0.5 and later: play_pgid is a process group. Stop it only if a process in the group is
+# a subshell of the old worker. Older workers: play_pid (or say_pid) is say, afplay, or a subshell.
+old_pgid=$(jq -r '.play_pgid // empty' "$SPEAK_STATE" 2>/dev/null)
 old_play=$(jq -r '.play_pid // .say_pid // empty' "$SPEAK_STATE" 2>/dev/null)
-if [ -n "$old_play" ] && [ "$old_play" != $$ ] && {
+if [ -n "$old_pgid" ] && [ "$old_pgid" != $$ ]; then
+  if ps -A -o pgid=,command= 2>/dev/null | awk -v g="$old_pgid" '$1 == g' | grep -q 'speak-worker'; then
+    kill -TERM -- -"$old_pgid" 2>/dev/null
+  fi
+elif [ -n "$old_play" ] && [ "$old_play" != $$ ] && {
   ps -p "$old_play" -o comm= 2>/dev/null | grep -Eq '(^|/)(say|afplay)$' ||
     ps -p "$old_play" -o command= 2>/dev/null | grep -q 'speak-worker'; }; then
   pkill -TERM -P "$old_play" 2>/dev/null
   kill "$old_play" 2>/dev/null
 fi
-rm -f "$SPEAK_TMP"/play.*.wav
+rm -f "$SPEAK_TMP"/play.* "$SPEAK_TMP"/intro.*
 
 # A job in current/ is from a worker that stopped before the job ended. Put it back in the queue.
 for f in "$SPEAK_CURRENT"/*.json; do
@@ -384,12 +536,13 @@ while :; do
   if [ -n "$play_pid" ] && ! kill -0 "$play_pid" 2>/dev/null; then
     wait "$play_pid" 2>/dev/null
     play_pid=
+    write_last "$cur_repo"
     drop_cur played
   fi
 
   if [ "$paused" = 0 ] && [ -z "$play_pid" ]; then
     [ -n "$cur" ] || pick_next
-    [ -n "$cur" ] && start_say
+    [ -n "$cur" ] && start_play
   fi
 
   write_state
