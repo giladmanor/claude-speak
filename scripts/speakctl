@@ -21,7 +21,8 @@ Usage: speakctl COMMAND
   back            Stop the current message and play the previous message again.
                   Repeat to go further back.
   skip            Stop the current message and skip all queued messages of its session.
-  pause [on|off]  Pause or resume. Without an argument, toggle.
+  pause [on|off]  Pause or resume. Without an argument, toggle. Resume starts at the
+                  sentence before the sentence that played at the pause.
   resume          Same as "pause off".
   clear           Stop the current message and delete all queued messages.
   status [--json] Show the state, the current message, and the queue.
@@ -54,7 +55,7 @@ status_json() {
     f=$(jq -r '.current.file // empty' "$SPEAK_STATE" 2>/dev/null)
     if [ -n "$f" ] && [ -f "$f" ]; then
       current=$(jq -c --arg src "$(jq -r '.current.source' "$SPEAK_STATE")" \
-        '{time, session_id, repo, text, source: $src}' "$f" 2>/dev/null) || current=null
+        '{time, session_id, repo, text, source: $src, resume: (.resume // null)}' "$f" 2>/dev/null) || current=null
     fi
   fi
   for f in "$SPEAK_QUEUE"/*.json; do [ -e "$f" ] && files+=("$f"); done
@@ -82,7 +83,8 @@ status_text() {
   status_json | jq -r '
     def short: (.text // "" | gsub("\\s+"; " ") | if length > 60 then .[0:60] + "..." else . end);
     "state: \(.state)" + (if .speech_on then "" else " (speech is off)" end),
-    "current: " + (if .current then "[\(.current.repo)] \(.current | short)" else "none" end),
+    "current: " + (if .current then "[\(.current.repo)] \(.current | short)" else "none" end)
+      + (if .current.resume then " (resume at byte \(.current.resume))" else "" end),
     "output: \(.output)" + (if .output == "file" then " (player: \(.player))" else "" end),
     "queue: \(.queue | length)",
     (.queue | to_entries[] | "  \(.key + 1). [\(.value.repo)] \(.value | short)")'

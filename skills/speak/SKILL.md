@@ -43,6 +43,8 @@ In the table, `speakctl` is the path that you found.
 - `speakctl back` again goes one more reply back.
 - `speakctl skip` stops the current reply and skips all queued replies of the same session.
 - `speakctl pause` without an argument toggles between pause and resume.
+- After a pause, resume starts one sentence before the point where the speech stopped.
+  `back` plays the reply from the start.
 - After a command, tell the user the result in one short sentence.
 
 ## Output mode

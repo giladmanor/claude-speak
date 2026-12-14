@@ -20,7 +20,7 @@ Tell Claude what you want in plain words. The `speak` skill runs the related com
 | "Back" or "repeat" | Stops the current reply and plays the previous reply again. |
 | "Skip" | Stops the current reply and skips all queued replies of the same session. |
 | "Pause", "stop", or "be quiet" | Pauses the speech. |
-| "Resume" | Resumes the speech. |
+| "Resume" | Resumes the speech. The speech starts again one sentence before the point where it stopped. |
 | "Clear the queue" | Stops the current reply and deletes all queued replies. |
 | "Is speech on?" | Tells you the status. |
 | "Send the speech to the device" | Sets the output mode `file`. Each reply goes to the player command as one WAV file. |
@@ -44,7 +44,7 @@ The start sound and the repo name always follow the same rule.
 The worker keeps the end time and the repository of the last speech in the file `last`.
 Thus the rule also works after the worker stops and starts again.
 
-A reply that `back` plays again, and a reply that plays again after a resume, follow the same rule.
+A reply that `back` plays again, and the part of a reply that plays after a resume, follow the same rule.
 For example, `back` immediately after a reply of the same repository plays no intro.
 `back` after more than 60 seconds of silence plays the intro.
 
@@ -181,6 +181,32 @@ The worker then deletes the temporary files of the reply in `tmp/`.
 If a worker stops with `kill -9`, the next worker stops the process group of the old worker.
 It does this only if a process in that group is a subshell of the old worker.
 
+## Pause and resume
+
+`say` cannot pause. Thus `pause` stops the speech, and resume starts a new play of the rest of the reply.
+
+When you pause, the worker finds the position in the reply where the speech stopped:
+
+- **stream mode**: `say` runs with `--interactive`. With this option, `say` writes each word to its output
+  when it speaks the word. The worker reads the last word from that output.
+  The position counts only the words of the reply. It does not count the intro, the delay, or "In <repo>.".
+- **file mode**: the worker estimates the position from the time that the player played.
+  It removes the length of the intro and the afplay latency from that time.
+  Then it divides by the length of the rendered speech, and multiplies by the length of the text.
+
+The worker then splits the text into sentences. A sentence ends at `.`, `!`, or `?` before a space, or at a line end.
+The resume point is the start of the sentence before the sentence that played at the pause.
+Thus you hear the end of the reply again with some context.
+If the pause was in the first or the second sentence, the resume point is the start of the reply.
+
+The worker keeps the resume point in the job file (`resume`, a byte offset in `text`).
+Thus the resume point stays when the worker stops and starts again.
+A worker that starts again is not paused. It plays the reply at once, from the resume point.
+If you pause again before the first word plays, the resume point does not change.
+
+Only a resume after a pause uses the resume point. `back` and a replay from the history play the reply from the start.
+`next`, `skip`, and `clear` move the reply to the history, and the worker removes its resume point.
+
 ## The control command: speakctl
 
 You can also run the control command in a shell. The hook makes the symlink
@@ -208,8 +234,10 @@ The meaning of each command:
 - **skip**: If no reply plays, `skip` does nothing. Else the worker uses the `session_id` of the current reply. The current reply and all queued replies with
   that `session_id` go to the history with the result `skipped`. The history keeps them, so `back` can play them.
   To delete them, change `cmd_skip` in `scripts/speak-worker.sh`.
-- **pause**: The worker stops the intro, `say`, or the player. Resume plays the current reply again from the start.
-  The intro rule applies to the replay.
+- **pause**: The worker records the point in the reply where the speech stopped. Then it stops the intro, `say`, or the player.
+  Resume plays the current reply from the start of the sentence before the sentence that played at the pause.
+  If the pause was in the first or the second sentence, resume plays the reply from the start.
+  See [Pause and resume](#pause-and-resume). The intro rule applies to the replay.
   While the worker is paused, it does not start a new reply and it does not stop for idle time.
   The `say` process cannot pause with `kill -STOP`: the audio continues in a different process.
 - **clear**: The current reply goes to the history with the result `interrupted`. The worker deletes all queued replies.
@@ -218,32 +246,44 @@ The meaning of each command:
 - **status**: Shows `playing`, `paused`, or `idle`, the current reply, the output mode, and the queue (repo and the first 60 characters).
   `status --json` gives one JSON object with the full text, for programs such as a user interface.
   The object also has `output` (`stream` or `file`) and `player` (the player command).
+  `current.resume` is the resume point of the current reply (a byte offset in its text), or `null`.
 - **output** and **player**: These commands do not go to the worker. They write the files `output` and `player`.
 
 ## Controls
 
 The plugin also has a mod (`hooks/register.tsx`). The mod shows the speech queue in each interactive session.
 
-- **The band above the prompt** shows one line, for example:
-  `🔊 billing-api · "The tests pass now…" · 2 queued  [ ⏮ ] [ ⏯ ] [ ⏭ ] [ skip ] [ clear ]`.
-  When the worker is paused, the line starts with `⏸ paused`.
-  The band is hidden when speech is off, or when the queue is idle and empty.
-- **The buttons** run `speakctl back`, `pause`, `next`, `skip`, and `clear`.
-  In the fullscreen terminal and in the desktop app, click a button.
-  You can also press ctrl+x tab to focus the band. Then press a hotkey: `b` (back), `p` (pause), `n` (next), `s` (skip), or `c` (clear).
-  Press Esc to go back to the prompt.
-- **The status line** shows a short form, for example `🔊 billing-api · 2 queued` or `⏸ 2 queued`.
+- **The cell to the right of the prompt** has the buttons. It shows one line, for example:
+  `🔊 billing-api  ⏮ ⏯ ⏭ skip clear`.
+  When the worker is paused, the line is `⏸ billing-api  ⏮ ▶ ⏭ skip clear`.
+  - Click a symbol to run `speakctl back`, `pause`, `next`, `skip`, or `clear`.
+    The cell then reads the status again immediately.
+  - The symbol under the pointer is highlighted.
+  - The cell shows only in the fullscreen terminal and in the Code tab of the desktop app.
+    It also shows while Claude works.
+  - The cell has a fixed width of 36 columns. The prompt wraps earlier to give these columns.
+    If less room is free, the cell makes the repo name shorter. Then it shows only the mark.
+    If the buttons do not fit (less than 23 columns), the cell does not show.
+  - The cell does not take keys. Click the symbols.
+- **The status line** shows the text of the current reply, for example
+  `🔊 billing-api · "The tests pass now. I changed the…" · 2 queued`.
+  When the worker is paused, the line starts with `⏸`.
+  The mod cuts the line to about 70 characters, so that it fits on one line of an 80-column terminal.
 - **The command `/speak-queue`** shows the state, the current reply, and the queue.
 
-- **Collapse the band**: press ctrl+x ctrl+a. Press it again to show the band.
+The cell and the status line are hidden when speech is off, or when the queue is idle and empty.
+
+The normal terminal (not fullscreen) has no buttons. There, the status line shows the queue.
+To control the queue, ask Claude (the `speak` skill), or run `speakctl` in a shell.
+For example, run `speakctl pause` or `speakctl next`.
 
 The mod reads `speakctl status --json` one time each second while the queue has replies.
 While the queue is idle, the mod looks only at the `queue/` and `current/` directories each second.
 In that state, it runs `speakctl` one time each 10 seconds. When speech is off, the mod does not run `speakctl`.
 
-The poll starts when the session starts. The band also starts the poll when the poll does not run,
+The poll starts when the session starts. The cell also starts the poll when the poll does not run,
 for example after `/reload-plugins` or after the engine stopped the timer.
-If no status is stored yet, the band reads the status one time before it draws.
+If no status is stored yet, the cell reads the status one time before it draws.
 
 After you install or update the plugin, run `/reload-plugins` in each open session.
 Without it, a session that was open before does not show the controls.
@@ -270,11 +310,11 @@ All files are in `~/.claude/speak/` (set `CLAUDE_SPEAK_DIR` to use a different d
 
 | File | Content |
 |---|---|
-| `queue/` | Jobs that wait. One JSON file for each reply: `time`, `session_id`, `repo`, `text`. The file names sort in arrival order. |
+| `queue/` | Jobs that wait. One JSON file for each reply: `time`, `session_id`, `repo`, `text`, and after a pause `resume`. The file names sort in arrival order. |
 | `current/` | The queued job that plays now. |
 | `played/` | The history: a maximum of 50 jobs. Each job also has `result` (`played`, `interrupted`, `skipped`, or `expired`) and `ended`. |
 | `cmd/` | Commands from `speakctl` that wait for the worker. |
-| `tmp/` | Files that are not complete. The scripts write here first, then move the file. Also the text and the temporary audio files of the current reply. |
+| `tmp/` | Files that are not complete. The scripts write here first, then move the file. Also the text, the output of `say --interactive`, and the temporary audio files of the current reply. |
 | `cache/` | The intro files: `intro-<key>.wav` (the start sound and "In <repo>.") and `intro-<key>.ms` (the length in milliseconds). A maximum of 50 intro files. |
 | `last` | The end time (seconds since 1970) and the repository of the last speech, separated by a tab. The intro rule uses it. |
 | `output` | Optional. The output mode: `stream` or `file`. `speakctl output` writes it. |
@@ -362,13 +402,18 @@ The hook makes this symlink when it queues the first reply. Before that, the ski
 - macOS (the plugin uses `say`; the intro also uses `afplay`, `afconvert`, `perl`, and `shasum`, which are part of macOS).
 - `jq`.
 - For the controls: a Claude Code version with mods.
-  Without mods, the queue, the worker, `speakctl`, and the skill work, but the band,
+  Without mods, the queue, the worker, `speakctl`, and the skill work, but the cell,
   the status line entry, and `/speak-queue` do not show.
 
 ## Known limits
 
 - Pause does not pause the audio. It stops `say`, because `say` cannot pause.
-  Resume plays the current reply again from the start.
+  Resume plays the reply from the start of the sentence before the sentence that played at the pause.
+- In stream mode, the position comes from the words that `say --interactive` writes. It is correct to one word.
+- In file mode, the position is an estimate from the time of the player. In a test, the error was up to about 0.35 seconds (about one word).
+  Near the end of a sentence, the estimate can be in the next sentence or in the previous sentence.
+  The estimate does not know the latency of a player other than `afplay`. A player on a different device can make the error larger.
+- The sentence split is simple. For example, "e.g. this" or "v1.2. Next" can give a sentence break at an unusual point.
 - `say` needs about 1.45 seconds before its first audio. Without an intro, the reply starts after this time.
   With an intro, the intro starts after about 0.3 seconds, and the speech follows it.
   The latency of `say` changes with the voice and with the load of the Mac. The delay before `say` uses a fixed value.
@@ -378,8 +423,8 @@ The hook makes this symlink when it queues the first reply. Before that, the ski
   because `say -o` must render all of the text first. For example, about 3 seconds for a short reply and about 8 seconds for a long reply.
 - The intro cache does not see a change of the system voice when `CLAUDE_SAY_VOICE` is set.
   It does not see a change of the system rate. Delete `cache/` to render the intro files again.
-- The band can show a change up to 1 second late.
-  While the queue is idle, the band can show a change up to 10 seconds late.
+- The cell and the status line can show a change up to 1 second late.
+  While the queue is idle, they can show a change up to 10 seconds late.
 
 ## Parts
 
@@ -391,6 +436,7 @@ The hook makes this symlink when it queues the first reply. Before that, the ski
 - `scripts/speak-lib.sh`: the paths, the lock, the output settings, and other functions that the scripts share.
 - `sounds/chirp.wav`: the default start sound, the first part of the intro (16-bit, 44100 Hz, mono, 0.25 seconds).
 - `skills/speak/SKILL.md`: tells Claude how to turn speech on and off, how to control the queue, and how to change the output mode.
-- `hooks/register.tsx`: the mod. It shows the band, the status line entry, and `/speak-queue`.
+- `hooks/register.tsx`: the mod. It shows the cell to the right of the prompt, the status line entry, and `/speak-queue`.
+- `hooks/beside.tsx`: the surface module (`Client`) of the cell. It draws the buttons and sends each click to the mod.
 - `types/index.d.ts`: the state contract of the mod.
 - `tests/controls.test.tsx`: the tests of the mod. Run `claude plugin test .`.

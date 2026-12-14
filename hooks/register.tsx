@@ -1,9 +1,9 @@
-// The speak controls: a band above the prompt, a status line entry, and the
-// /speak-queue command. The data comes from `speakctl status --json`.
+// The speak controls: a cell to the right of the prompt, a status line entry,
+// and the /speak-queue command. The data comes from `speakctl status --json`.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { SpeakBand } from '../types'
+import type { SpeakBand, SpeakCell } from '../types'
 
 // Change the shape tag when the fields of SpeakBand change.
 const status = atom({ plugin: 'speak', key: 'status' } as const, null, {
@@ -18,15 +18,27 @@ const TEXT_MAX = 200
 
 type Paths = { speakctl: string; flag: string; queue: string; current: string }
 
-type Button = { key: string; label: string; cmd: string; hotkey: string }
+// The speakctl commands that the cell can run.
+const COMMANDS: readonly string[] = ['back', 'pause', 'next', 'skip', 'clear']
 
-const BUTTONS: readonly Button[] = [
-  { key: 'back', label: '⏮', cmd: 'back', hotkey: 'b' },
-  { key: 'pause', label: '⏯', cmd: 'pause', hotkey: 'p' },
-  { key: 'next', label: '⏭', cmd: 'next', hotkey: 'n' },
-  { key: 'skip', label: 'skip', cmd: 'skip', hotkey: 's' },
-  { key: 'clear', label: 'clear', cmd: 'clear', hotkey: 'c' },
-]
+// The key of the Client in the cell.
+const CELL_KEY = 'speak-cell'
+// The width of the controls `⏮ ⏯ ⏭ skip clear` in cells, with the blanks.
+// Keep it the same as CONTROLS in hooks/beside.tsx.
+const CONTROLS_WIDTH = 2 + 2 + 2 + 4 + 5 + 4
+// The blank cells between the head and the controls.
+const HEAD_GAP = 2
+// The width of the mark (🔊 or ⏸) and the blank after it.
+const MARK_WIDTH = 3
+// The maximum width of the repo name in the cell.
+const REPO_MAX = 12
+// The shortest repo name that the cell shows. If less room is free, the cell
+// shows only the mark.
+const REPO_MIN = 4
+
+// The status line shows one line. Claude Code writes "⚠ speak: " before it,
+// so keep the text in about 70 cells to fit a terminal of 80 columns.
+const STATUS_MAX = 70
 
 // Make a SpeakBand from the output of `speakctl status --json`.
 // Return null when speech is off or the output is not valid.
@@ -63,13 +75,6 @@ export function isQuiet(s: SpeakBand | null): boolean {
   return s === null || (s.state === 'idle' && s.queued === 0 && !s.text)
 }
 
-// The short form for the status line, or undefined to clear it.
-export function statusLine(s: SpeakBand | null): string | undefined {
-  if (s === null || isQuiet(s)) return undefined
-  const queued = `${s.queued} queued`
-  if (s.state === 'paused') return `⏸ ${queued}`
-  return s.repo ? `🔊 ${s.repo} · ${queued}` : `🔊 ${queued}`
-}
 
 // The width of one character in terminal cells: emoji, media symbols, and
 // East Asian wide characters take 2. All other characters take 1.
@@ -107,17 +112,48 @@ function cut(text: string, max: number): string {
   return out.trimEnd() + '…'
 }
 
-// The text part of the band, cut to fit `room` cells.
-export function bandText(s: SpeakBand, room: number): string {
-  const mark = s.state === 'paused' ? '⏸ paused' : '🔊'
+// The text for the status line, or undefined to clear it. The line is
+// `<mark> <repo> · "<text>…" · <n> queued`, cut to `room` cells.
+export function statusLine(
+  s: SpeakBand | null,
+  room = STATUS_MAX,
+): string | undefined {
+  if (s === null || isQuiet(s)) return undefined
+  const mark = s.state === 'paused' ? '⏸' : '🔊'
   const head = s.repo ? `${mark} ${s.repo}` : mark
   const tail = `${s.queued} queued`
-  const fixed = `${head} ·  · ${tail}`
-  const quote = s.text ? cut(s.text, room - cells(fixed) - 2) : ''
+  const fixed = `${head} · "" · ${tail}`
+  const quote = s.text ? cut(s.text, room - cells(fixed)) : ''
   const line = quote
     ? `${head} · "${quote}" · ${tail}`
     : `${head} · ${tail}`
   return cut(line, room)
+}
+
+// The props of the cell for `maxColumns` free columns, or null when there is
+// nothing to show or the controls do not fit. The width is fixed for a given
+// `maxColumns`, so the cell does not change its size with the repo name.
+export function cellProps(
+  s: SpeakBand | null,
+  maxColumns: number,
+): SpeakCell | null {
+  if (s === null || isQuiet(s)) return null
+  const mark = s.state === 'paused' ? '⏸' : '🔊'
+  const free = maxColumns - HEAD_GAP - CONTROLS_WIDTH - MARK_WIDTH
+  const repoRoom = Math.min(REPO_MAX, free)
+  if (repoRoom >= REPO_MIN) {
+    const repo = s.repo ? cut(s.repo, repoRoom) : ''
+    const head = repo ? `${mark} ${repo}` : mark
+    return { state: s.state, head, headWidth: MARK_WIDTH + repoRoom }
+  }
+  const markOnly = cells(mark)
+  if (maxColumns < markOnly + HEAD_GAP + CONTROLS_WIDTH) return null
+  return { state: s.state, head: mark, headWidth: markOnly }
+}
+
+// The full width of a cell with these props.
+export function cellWidth(p: SpeakCell): number {
+  return p.headWidth + HEAD_GAP + CONTROLS_WIDTH
 }
 
 // The state of this module. Each load of the module has its own copy.
@@ -132,7 +168,7 @@ let lastTick = 0
 let busySince = 0
 // True after the first status was stored in this load.
 let hasStored = false
-// True after the band read the status one time without the poll.
+// True after the cell read the status one time without the poll.
 let hasPeeked = false
 let starting: Promise<void> | null = null
 
@@ -258,7 +294,7 @@ export const register: Register = on => {
       description: 'Show the state of the speech queue and the queued replies',
     })
     // A session.start comes at the start of the session, and after a reload
-    // that changed this module. The band also starts the poll (see below).
+    // that changed this module. The cell also starts the poll (see below).
     if (e.isInteractive) await ensurePoll($)
     return next(e)
   })
@@ -285,8 +321,18 @@ export const register: Register = on => {
     return { text: (stdout || stderr).trimEnd() || 'No status.' }
   })
 
-  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    // The band is only drawn in a session with a screen. Start the poll here
+  // A click on a control of the cell. The surface module (beside.tsx) posts
+  // `{ cmd }`. The data comes from code, so accept only a known command.
+  on('ui.message', async ($, e, next) => {
+    if (e.element !== CELL_KEY) return next(e)
+    const d = e.data as { cmd?: unknown } | null
+    const cmd = typeof d?.cmd === 'string' ? d.cmd : ''
+    if (COMMANDS.includes(cmd)) await press($, cmd)
+    return next(e)
+  })
+
+  on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
+    // The cell is only drawn in a session with a screen. Start the poll here
     // too: the session.start of this load can be missing or can come too early.
     void ensurePoll($).catch(() => undefined)
     let s = await read($, status)
@@ -296,25 +342,20 @@ export const register: Register = on => {
       hasPeeked = true
       s = await fetchStatus($).catch(() => null)
     }
-    if (e.props.hasSurvey || s === null || isQuiet(s)) return next(e)
+    const props = cellProps(s, e.props.maxColumns)
+    if (props === null) return next(e)
+    // Only the terminal and the desktop draw a Client.
+    if (e.surface !== 'terminal' && e.surface !== 'desktop') return next(e)
 
-    const { Box, Button, Text } = $.ui.resolve(e)
-    // Each button takes its label, the brackets, and one space.
-    const buttonCells = BUTTONS.reduce((n, b) => n + cells(b.label) + 5, 0)
-    const room = Math.max(10, e.props.bodyColumns - buttonCells - 1)
-
+    const { Client } = $.ui.resolve(e)
     return (
-      <Box flexDirection="row">
-        <Text wrap="truncate-end">{bandText(s, room)} </Text>
-        {BUTTONS.map(b => (
-          <Button
-            key={b.key}
-            label={b.label}
-            hotkey={b.hotkey}
-            onPress={() => press($, b.cmd)}
-          />
-        ))}
-      </Box>
+      <Client
+        key={CELL_KEY}
+        module="./beside.tsx"
+        props={props}
+        width={cellWidth(props)}
+        height={1}
+      />
     )
   })
 }

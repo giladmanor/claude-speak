@@ -12,6 +12,16 @@ export type SpeakBand = {
   queued: number
 }
 
+// The props of the cell to the right of the prompt (hooks/beside.tsx).
+export type SpeakCell = {
+  // The state of the worker. The cell shows ▶ in place of ⏯ while paused.
+  state: 'playing' | 'paused' | 'idle'
+  // The mark and the repo, already cut to fit `headWidth` cells.
+  head: string
+  // The fixed width of the head in cells.
+  headWidth: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     speak: { status: Shaped<SpeakBand | null> }

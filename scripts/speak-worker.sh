@@ -19,6 +19,14 @@
 # Output "file": the worker renders the intro and the full text into one WAV file.
 # Then it runs the player command with the path of that file as the last argument.
 #
+# Pause and resume: say cannot pause, so pause stops the play and records the position.
+# In stream mode, say runs with --interactive. say then writes each word to its output when it
+# speaks that word. The worker reads the last word from that output (say_pos). In file mode, the
+# worker estimates the position from the time that the player played (file_pos).
+# The worker keeps the resume point in the job file (.resume, a byte offset in .text). The resume
+# point is the start of the sentence before the sentence that played at the pause.
+# A resume plays the text from that point. Each other start plays the text from the start.
+#
 # Each job plays in one child process with its own process group (play_pid = the group ID).
 # A command stops all processes of the group at once: afplay, the delay, say, or the player.
 # Only the worker changes queue/, current/, and played/ (the hook only adds to queue/).
@@ -69,6 +77,10 @@ state_line=
 sound_warned= # the missing sound file that the log already shows
 play_count=0  # number of jobs that this worker started; gives each job its own temporary file names
 say_args=()   # the voice and rate options for say
+play_base=    # the path (without the extension) of the temporary files of the play that runs now
+play_from=0   # the byte offset in the job text where the play that runs now starts
+play_prefix=0 # the bytes before the job text in the say text file ("In <repo>.\n" in the fast path)
+play_output=  # the output mode of the play that runs now
 
 log() { printf '%s worker[%s]: %s\n' "$(date '+%F %T')" $$ "$*" >&2; }
 
@@ -103,6 +115,7 @@ stop_play() {
     play_pid=
     write_last "$cur_repo"
   fi
+  play_base=
   rm -f "$SPEAK_TMP/play.$$".*
 }
 
@@ -118,12 +131,35 @@ trim_history() {
 to_history() {
   local f=$1 result=$2 name
   name=$(basename "$f")
-  jq --arg r "$result" '.result = $r | .ended = now' "$f" > "$SPEAK_TMP/$name.h" 2>/dev/null &&
+  jq --arg r "$result" '.result = $r | .ended = now | del(.resume)' "$f" > "$SPEAK_TMP/$name.h" 2>/dev/null &&
     mv -f "$SPEAK_TMP/$name.h" "$SPEAK_PLAYED/$name" && rm -f "$f"
   trim_history
 }
 
 clear_cur() { cur= cur_src= cur_repo= cur_session=; }
+
+# Set the resume point of the job file FILE to OFFSET (bytes). An empty OFFSET removes it.
+# Write the file only when the value changes.
+set_resume() {
+  local f=$1 r=$2 old
+  [ -f "$f" ] || return 0
+  old=$(jq -r '.resume // ""' "$f" 2>/dev/null)
+  [ "$old" = "$r" ] && return 0
+  if [ -n "$r" ]; then
+    jq --argjson r "$r" '.resume = $r' "$f" > "$SPEAK_TMP/resume.$$" 2>/dev/null
+  else
+    jq 'del(.resume)' "$f" > "$SPEAK_TMP/resume.$$" 2>/dev/null
+  fi && mv -f "$SPEAK_TMP/resume.$$" "$f"
+  rm -f "$SPEAK_TMP/resume.$$"
+}
+
+# Print the resume point of the job file FILE: a byte offset in .text, or 0.
+get_resume() {
+  local r
+  r=$(jq -r '.resume // 0' "$1" 2>/dev/null)
+  case $r in '' | *[!0-9]*) r=0 ;; esac
+  printf '%s\n' "$r"
+}
 
 # Stop the current job. A queue job goes to history with RESULT, or back to the queue if RESULT is "requeue".
 drop_cur() {
@@ -132,10 +168,14 @@ drop_cur() {
   [ -n "$cur" ] || return
   if [ "$cur_src" = queue ]; then
     if [ "$result" = requeue ]; then
+      set_resume "$cur" ""
       mv -f "$cur" "$SPEAK_QUEUE/" 2>/dev/null
     else
       to_history "$cur" "$result"
     fi
+  else
+    # A history job keeps no resume point after it stops.
+    set_resume "$cur" ""
   fi
   clear_cur
 }
@@ -229,6 +269,80 @@ join_wav() {
   ' "$@"
 }
 
+# Print the byte offset in the say text file TXT of the last word that say spoke, or nothing.
+# OUT is the output of say --interactive=bold (TERM=xterm-256color). For each word, say writes
+# "\r\e[M" and the line, with the word between "\e[1m" and "\e(B\e[m". After the last word of a
+# line, say writes "\n" (also for an empty line). The first word of a new line has no "\r\e[M".
+say_pos() {
+  perl -e '
+    my ($out, $txt) = @ARGV;
+    open(my $t, "<:raw", $txt) or exit 0;
+    my @start = (0);
+    my $n = 0;
+    while (my $l = <$t>) { $n += length $l; push @start, $n }
+    close $t;
+    open(my $o, "<:raw", $out) or exit 0;
+    my $d = do { local $/; <$o> };
+    close $o;
+    my ($line, $cur, $pos) = (0, 0, undef);
+    while ($d =~ /\G(?:(\e\[1m)|(\e\[[0-9;?]*[A-Za-z]|\e\([A-Za-z0-9])|(\r)|(\n)|([^\e\r\n]+)|(\e))/gc) {
+      if (defined $1) { $pos = ($start[$line] // $n) + $cur }
+      elsif (defined $3) { $cur = 0 }
+      elsif (defined $4) { $line++; $cur = 0 }
+      elsif (defined $5) { $cur += length $5 }
+    }
+    print "$pos\n" if defined $pos;
+  ' "$1" "$2"
+}
+
+# Print the start of the sentence before the sentence that has the byte offset POS: sentence_before POS.
+# The text comes on stdin. A sentence ends at ".", "!", or "?" (and closing quotes or brackets)
+# before white space, or at a line end. If POS is in the first or second sentence, print 0.
+sentence_before() {
+  perl -e '
+    my $pos = $ARGV[0];
+    my $d = do { local $/; <STDIN> } // "";
+    my @starts = (0);
+    while ($d =~ /(?:[.!?]["\x27)\]]*\s+|[ \t]*\n\s*)/g) {
+      my $e = pos($d);
+      push @starts, $e if $e < length($d) && $e > $starts[-1];
+    }
+    my $k = 0;
+    for my $i (0 .. $#starts) { $k = $i if $starts[$i] <= $pos }
+    print $k >= 1 ? $starts[$k - 1] : 0, "\n";
+  ' "$1"
+}
+
+# Print the time in milliseconds since 1970.
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
+
+# Print the byte offset in the job text that the play that runs now has reached, or nothing
+# if no word of the job text played yet.
+play_pos() {
+  local b=$play_base off= t0 ms intro_ms speech_ms len elapsed
+  [ -n "$b" ] || return 0
+  if [ "$play_output" = file ]; then
+    # The player started at the time in $b.pstart. The file $b.meta has the length of the intro,
+    # the length of the speech (milliseconds), and the length of the text (bytes).
+    [ -f "$b.pstart" ] && [ -f "$b.meta" ] || return 0
+    read -r t0 < "$b.pstart"
+    read -r intro_ms speech_ms len < "$b.meta"
+    ms=$(now_ms)
+    elapsed=$(( ms - t0 - AFPLAY_LATENCY - intro_ms ))
+    [ "$elapsed" -gt 0 ] && [ "${speech_ms:-0}" -gt 0 ] || return 0
+    [ "$elapsed" -gt "$speech_ms" ] && elapsed=$speech_ms
+    off=$(( elapsed * len / speech_ms ))
+  else
+    [ -f "$b.say.out" ] || return 0
+    off=$(say_pos "$b.say.out" "$b.txt")
+    [ -n "$off" ] || return 0
+    off=$(( off - play_prefix ))
+    # A word of "In <repo>." in the fast path is not a word of the job text.
+    [ "$off" -ge 0 ] || return 0
+  fi
+  printf '%s\n' $(( play_from + off ))
+}
+
 # Set say_args to the voice and rate options. Set voice_key to the voice (or the system voice) and the rate.
 set_voice() {
   say_args=()
@@ -305,14 +419,19 @@ intro_wanted() {
 
 # Start the child that plays the current job. The child gets its own process group (set -m).
 start_play() {
-  local text intro= intro_ms=0 base wbase output player want=0 fast=0 delay=0
+  local text intro= intro_ms=0 base wbase output player want=0 fast=0 delay=0 from
   text=$(jq -r '.text // ""' "$cur" 2>/dev/null)
+  # After a pause, play from the resume point. LC_ALL=C: the offsets are bytes.
+  from=$(get_resume "$cur")
+  [ "$from" -lt "${#text}" ] || from=0
+  text=${text:$from}
   find_sound
   set_voice
   output=$(speak_output)
   player=$(speak_player)
   play_count=$((play_count + 1))
   base="$SPEAK_TMP/play.$$.$play_count"
+  play_base=$base play_from=$from play_prefix=0 play_output=$output
 
   if { [ -n "$sound" ] || [ -n "$cur_repo" ]; } && intro_wanted "$cur_repo"; then
     want=1
@@ -340,8 +459,13 @@ start_play() {
         [ -n "$intro" ] && parts+=("$intro")
       fi
       if say "${say_args[@]}" --file-format=WAVE --data-format="$WAV_FORMAT" -o "$base.speech.wav" \
-        -f "$base.txt" && join_wav "$base.all.wav" "${parts[@]}" "$base.speech.wav" > /dev/null; then
+        -f "$base.txt" && all_ms=$(join_wav "$base.all.wav" "${parts[@]}" "$base.speech.wav"); then
         rm -f "$base.speech.wav"
+        # Record the lengths and the start time of the player for play_pos.
+        part_ms=0
+        [ ${#parts[@]} -gt 0 ] && read -r part_ms < "$wbase.ms"
+        echo "${part_ms:-0} $(( all_ms - ${part_ms:-0} )) ${#text}" > "$base.meta"
+        now_ms > "$base.pstart"
         /bin/bash -c "$player \"\$1\"" speak-player "$base.all.wav" < /dev/null >&2 ||
           log "player failed: $player"
       else
@@ -354,7 +478,10 @@ start_play() {
       # The intro is not in the cache. Do not wait for a render: play only the sound now,
       # and add the repo to the text. Make the cached intro for the next time.
       fast=1
-      [ -n "$cur_repo" ] && printf 'In %s.\n%s\n' "$cur_repo" "$text" > "$base.txt"
+      if [ -n "$cur_repo" ]; then
+        printf 'In %s.\n%s\n' "$cur_repo" "$text" > "$base.txt"
+        play_prefix=$(( ${#cur_repo} + 5 ))
+      fi
       build_intro_bg "$wbase" "$cur_repo" "$sound"
       [ -n "$sound" ] && intro=$sound
       intro_ms=0
@@ -366,7 +493,8 @@ start_play() {
     (
       if [ -n "$intro" ]; then afplay "$intro" & fi
       if [ "$delay" -gt 0 ]; then sleep "$(ms_to_s "$delay")"; fi
-      say "${say_args[@]}" -f "$base.txt"
+      # --interactive writes each word when say speaks it. play_pos reads the output.
+      TERM=xterm-256color say "${say_args[@]}" --interactive=bold -f "$base.txt" > "$base.say.out"
       wait
       rm -f "$base".*
     ) &
@@ -382,6 +510,7 @@ start_play() {
   how="$output, intro=$how"
   [ "$output" = stream ] && how="$how, delay=${delay}ms"
   [ "$output" = file ] && how="$how, player=$player"
+  [ "$from" -gt 0 ] && how="$how, from=$from"
   log "play $(basename "$cur") ($cur_src, pid=$play_pid, $how): $(printf "%s" "$text" | tr "\n" " " | cut -c1-50)"
 }
 
@@ -411,6 +540,8 @@ cmd_back() {
   [ -n "$target" ] || { log "back: no history"; return; }
   paused=0
   drop_cur requeue
+  # A replay from the history plays from the start.
+  set_resume "$target" ""
   load_cur "$target" history
 }
 
@@ -438,8 +569,19 @@ cmd_pause() {
     *) if [ "$paused" = 1 ]; then want=off; else want=on; fi ;;
   esac
   if [ "$want" = on ]; then
-    # SIGSTOP on say does not pause the audio, so stop the player. Resume plays the job again from the start.
+    # SIGSTOP on say does not pause the audio, so stop the player. Before that, record the resume
+    # point in the job file: the start of the sentence before the sentence that played.
+    # If no word of the job text played in this play, keep the resume point as it is.
     paused=1
+    if [ -n "$cur" ] && [ -n "$play_pid" ]; then
+      local pos resume
+      pos=$(play_pos)
+      if [ -n "$pos" ]; then
+        resume=$(jq -j '.text // ""' "$cur" 2>/dev/null | sentence_before "$pos")
+        [ -n "$resume" ] && set_resume "$cur" "$resume"
+        log "pause: position $pos, resume at $resume"
+      fi
+    fi
     stop_play
   else
     paused=0
