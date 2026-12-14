@@ -253,37 +253,38 @@ The meaning of each command:
 
 The plugin also has a mod (`hooks/register.tsx`). The mod shows the speech queue in each interactive session.
 
-- **The cell to the right of the prompt** has the buttons. It shows one line, for example:
-  `🔊 billing-api  ⏮ ⏯ ⏭ skip clear`.
-  When the worker is paused, the line is `⏸ billing-api  ⏮ ▶ ⏭ skip clear`.
-  - Click a symbol to run `speakctl back`, `pause`, `next`, `skip`, or `clear`.
-    The cell then reads the status again immediately.
-  - The symbol under the pointer is highlighted.
-  - The cell shows only in the fullscreen terminal and in the Code tab of the desktop app.
-    It also shows while Claude works.
-  - The cell has a fixed width of 36 columns. The prompt wraps earlier to give these columns.
-    If less room is free, the cell makes the repo name shorter. Then it shows only the mark.
-    If the buttons do not fit (less than 23 columns), the cell does not show.
-  - The cell does not take keys. Click the symbols.
+- **The band above the prompt** has the buttons. The band shows them on its right side, for example:
+  `🔊 billing-api  [ ⏮ ] [ ⏯ ] [ ⏭ ] [ skip ] [ clear ]`.
+  When the worker is paused, the band shows `⏸ billing-api` and the pause button shows `▶`.
+  - The buttons run `speakctl back`, `pause`, `next`, `skip`, and `clear`.
+    After a press, the band reads the status again immediately.
+  - In the fullscreen terminal and in the desktop app, click a button.
+  - In the normal terminal, press ctrl+x tab to move the focus to the band.
+    Then press `b` (back), `p` (pause), `n` (next), `s` (skip), or `c` (clear).
+    Press Esc to move the focus back to the prompt.
+  - Press ctrl+x ctrl+a to collapse the band or to expand it again.
+  - The band does not show the text of the reply. The status line shows it.
+  - If the band is narrow, the band makes the repo name shorter. Then it shows only the mark.
+    If there is no room for the mark, the band shows only the buttons.
+  - The band uses its own line above the prompt. The prompt keeps its full width.
 - **The status line** shows the text of the current reply, for example
   `🔊 billing-api · "The tests pass now. I changed the…" · 2 queued`.
   When the worker is paused, the line starts with `⏸`.
   The mod cuts the line to about 70 characters, so that it fits on one line of an 80-column terminal.
 - **The command `/speak-queue`** shows the state, the current reply, and the queue.
 
-The cell and the status line are hidden when speech is off, or when the queue is idle and empty.
-
-The normal terminal (not fullscreen) has no buttons. There, the status line shows the queue.
-To control the queue, ask Claude (the `speak` skill), or run `speakctl` in a shell.
+The band and the status line are hidden when speech is off, or when the queue is idle and empty.
+The band is also hidden while a survey uses the band.
+You can also ask Claude (the `speak` skill), or run `speakctl` in a shell.
 For example, run `speakctl pause` or `speakctl next`.
 
 The mod reads `speakctl status --json` one time each second while the queue has replies.
 While the queue is idle, the mod looks only at the `queue/` and `current/` directories each second.
 In that state, it runs `speakctl` one time each 10 seconds. When speech is off, the mod does not run `speakctl`.
 
-The poll starts when the session starts. The cell also starts the poll when the poll does not run,
+The poll starts when the session starts. The band also starts the poll when the poll does not run,
 for example after `/reload-plugins` or after the engine stopped the timer.
-If no status is stored yet, the cell reads the status one time before it draws.
+If no status is stored yet, the band reads the status one time before it draws.
 
 After you install or update the plugin, run `/reload-plugins` in each open session.
 Without it, a session that was open before does not show the controls.
@@ -402,7 +403,7 @@ The hook makes this symlink when it queues the first reply. Before that, the ski
 - macOS (the plugin uses `say`; the intro also uses `afplay`, `afconvert`, `perl`, and `shasum`, which are part of macOS).
 - `jq`.
 - For the controls: a Claude Code version with mods.
-  Without mods, the queue, the worker, `speakctl`, and the skill work, but the cell,
+  Without mods, the queue, the worker, `speakctl`, and the skill work, but the band,
   the status line entry, and `/speak-queue` do not show.
 
 ## Known limits
@@ -423,7 +424,7 @@ The hook makes this symlink when it queues the first reply. Before that, the ski
   because `say -o` must render all of the text first. For example, about 3 seconds for a short reply and about 8 seconds for a long reply.
 - The intro cache does not see a change of the system voice when `CLAUDE_SAY_VOICE` is set.
   It does not see a change of the system rate. Delete `cache/` to render the intro files again.
-- The cell and the status line can show a change up to 1 second late.
+- The band and the status line can show a change up to 1 second late.
   While the queue is idle, they can show a change up to 10 seconds late.
 
 ## Parts
@@ -436,7 +437,6 @@ The hook makes this symlink when it queues the first reply. Before that, the ski
 - `scripts/speak-lib.sh`: the paths, the lock, the output settings, and other functions that the scripts share.
 - `sounds/chirp.wav`: the default start sound, the first part of the intro (16-bit, 44100 Hz, mono, 0.25 seconds).
 - `skills/speak/SKILL.md`: tells Claude how to turn speech on and off, how to control the queue, and how to change the output mode.
-- `hooks/register.tsx`: the mod. It shows the cell to the right of the prompt, the status line entry, and `/speak-queue`.
-- `hooks/beside.tsx`: the surface module (`Client`) of the cell. It draws the buttons and sends each click to the mod.
+- `hooks/register.tsx`: the mod. It shows the band above the prompt, the status line entry, and `/speak-queue`.
 - `types/index.d.ts`: the state contract of the mod.
 - `tests/controls.test.tsx`: the tests of the mod. Run `claude plugin test .`.

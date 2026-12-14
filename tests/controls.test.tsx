@@ -1,22 +1,21 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-const CELL = {
+const BAND = {
   plugin: 'speak',
-  component: 'BesidePrompt',
+  component: 'AbovePrompt',
   props: {
-    maxColumns: 60,
-    floatRows: 10,
-    floatColumns: 100,
+    hasSurvey: false,
+    isCollapsed: false,
     isWorking: false,
+    maxRows: 10,
+    bodyColumns: 100,
+    scroll: { offset: 0, bodyRows: 10 },
     view: {},
   },
 } as const
 const SPEAKCTL = '/Users/me/.claude/speak/speakctl'
-
-// The column of each control in the cell, with the full head (15 cells):
-// `🔊 billing-api    ⏮ ⏯ ⏭ skip clear`.
-const AT = { back: 17, pause: 20, next: 23, skip: 26, clear: 31 }
+const KEYS = ['back', 'pause', 'next', 'skip', 'clear']
 
 const PLAYING = {
   state: 'playing',
@@ -66,123 +65,92 @@ function world(on: On, status: { value: object }) {
 }
 
 for (const surface of ['terminal', 'desktop'] as const) {
-  test(`the cell shows the reply that plays (${surface})`, async ($, on) => {
+  test(`the band shows the controls on the right (${surface})`, async ($, on) => {
     const w = world(on, { value: PLAYING })
     await $.session.start({ cwd: '/', surface, isInteractive: true })
     await w.clock.advance(1000)
 
-    const ui = await $.ui.mount({ ...CELL, surface })
-    const scope = { in: 'speak-cell' }
-    expect(await ui.find({ type: 'Text', text: '🔊 billing-api', ...scope })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '⏯', ...scope })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: 'skip', ...scope })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: 'clear', ...scope })).toBeDefined()
+    const ui = await $.ui.mount({ ...BAND, surface })
+    // The row fills the band and puts its children at the right edge.
+    expect(await ui.drawn()).toMatchObject({
+      type: 'Box',
+      props: { flexDirection: 'row', width: '100%', justifyContent: 'flex-end' },
+    })
+    expect(await ui.find({ type: 'Text', text: '🔊 billing-api' })).toBeDefined()
+    const buttons = await ui.findAll({ type: 'Button' })
+    expect(buttons.map(b => b.key)).toEqual(KEYS)
+    expect(buttons.map(b => b.props.label)).toEqual(['⏮', '⏯', '⏭', 'skip', 'clear'])
+    expect(buttons.map(b => b.props.hotkey)).toEqual(['b', 'p', 'n', 's', 'c'])
+    // The band shows no preview of the text. The status line shows it.
+    expect(await ui.find({ type: 'Text', text: /queued|The tests/ })).toBeUndefined()
+    expect(w.lines[w.lines.length - 1]).toMatch(/^🔊 billing-api · "The tests/)
     await ui.unmount()
   })
 
-  test(`the cell shows the paused marks (${surface})`, async ($, on) => {
+  test(`the band shows the paused marks (${surface})`, async ($, on) => {
     const w = world(on, { value: PAUSED })
     await $.session.start({ cwd: '/', surface, isInteractive: true })
     await w.clock.advance(1000)
 
-    const ui = await $.ui.mount({ ...CELL, surface })
-    const scope = { in: 'speak-cell' }
-    expect(await ui.find({ type: 'Text', text: '⏸ billing-api', ...scope })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '▶', ...scope })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '⏯', ...scope })).toBeUndefined()
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await ui.find({ type: 'Text', text: '⏸ billing-api' })).toBeDefined()
+    expect((await ui.find({ key: 'pause' }))?.props.label).toBe('▶')
     await ui.unmount()
   })
 
-  test(`a click on a control runs speakctl (${surface})`, async ($, on) => {
+  test(`a press on a button runs speakctl (${surface})`, async ($, on) => {
     const w = world(on, { value: PLAYING })
     await $.session.start({ cwd: '/', surface, isInteractive: true })
     await w.clock.advance(1000)
 
-    const ui = await $.ui.mount({ ...CELL, surface })
-    for (const [cmd, x] of Object.entries(AT)) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    for (const key of KEYS) {
       const before = w.runs.length
-      await ui.pointer({ type: 'down', x, y: 0, button: 'left' })
+      await ui.press({ key })
       const after = w.runs.slice(before)
-      expect(after[0]).toEqual([SPEAKCTL, cmd])
+      expect(after[0]).toEqual([SPEAKCTL, key])
       // The press reads the status again at once.
       expect(after[1]).toEqual([SPEAKCTL, 'status', '--json'])
     }
-    // A click on the head or on a blank cell runs nothing.
-    const before = w.runs.length
-    await ui.pointer({ type: 'down', x: 3, y: 0, button: 'left' })
-    await ui.pointer({ type: 'down', x: 19, y: 0, button: 'left' })
-    expect(w.runs.length).toBe(before)
     await ui.unmount()
   })
 
-  test(`the cell accepts only known commands (${surface})`, async ($, on) => {
+  test(`the band cuts the repo name to fit (${surface})`, async ($, on) => {
     const w = world(on, { value: PLAYING })
     await $.session.start({ cwd: '/', surface, isInteractive: true })
     await w.clock.advance(1000)
 
-    const ui = await $.ui.mount({ ...CELL, surface })
-    const before = w.runs.length
-    await ui.post({ cmd: 'rm' })
-    await ui.post({ nothing: true })
-    expect(w.runs.length).toBe(before)
-    await ui.post({ cmd: 'skip' })
-    expect(w.runs[before]).toEqual([SPEAKCTL, 'skip'])
-    await ui.unmount()
-  })
-
-  test(`the pointer highlights a control (${surface})`, async ($, on) => {
-    const w = world(on, { value: PLAYING })
-    await $.session.start({ cwd: '/', surface, isInteractive: true })
-    await w.clock.advance(1000)
-
-    const ui = await $.ui.mount({ ...CELL, surface })
-    await ui.pointer({ type: 'move', x: AT.skip + 1, y: 0 })
-    const skip = await ui.find({ type: 'Text', text: 'skip', in: 'speak-cell' })
-    expect(skip?.props).toMatchObject({ inverse: true })
-    await ui.pointer({ type: 'leave', x: AT.skip + 1, y: 0 })
-    const after = await ui.find({ type: 'Text', text: 'skip', in: 'speak-cell' })
-    expect(after?.props).toMatchObject({ inverse: false })
-    await ui.unmount()
-  })
-
-  test(`the cell cuts the repo name to fit (${surface})`, async ($, on) => {
-    const w = world(on, { value: PLAYING })
-    await $.session.start({ cwd: '/', surface, isInteractive: true })
-    await w.clock.advance(1000)
-
-    // 30 columns: the repo gets 30 - 2 - 19 - 3 = 6 cells.
-    const props = { ...CELL.props, maxColumns: 30 }
-    const ui = await $.ui.mount({ ...CELL, props, surface })
-    expect(await ui.find({ type: 'Text', text: '🔊 billi…', in: 'speak-cell' })).toBeDefined()
+    // The buttons take 39 cells and the gap 2. At 50 columns, the repo gets
+    // 50 - 39 - 2 - 3 = 6 cells.
+    const ui = await $.ui.mount({ ...BAND, props: { ...BAND.props, bodyColumns: 50 }, surface })
+    expect(await ui.find({ type: 'Text', text: '🔊 billi…' })).toBeDefined()
     await ui.unmount()
 
-    // 24 columns: only the mark and the controls.
-    const narrow = { ...CELL.props, maxColumns: 24 }
-    const ui2 = await $.ui.mount({ ...CELL, props: narrow, surface })
-    expect(await ui2.find({ type: 'Text', text: '🔊', in: 'speak-cell' })).toBeDefined()
-    expect(await ui2.find({ type: 'Text', text: 'clear', in: 'speak-cell' })).toBeDefined()
+    // At 44 columns, only the mark and the buttons.
+    const ui2 = await $.ui.mount({ ...BAND, props: { ...BAND.props, bodyColumns: 44 }, surface })
+    expect(await ui2.find({ type: 'Text', text: '🔊' })).toBeDefined()
+    expect(await ui2.findAll({ type: 'Button' })).toHaveLength(5)
     await ui2.unmount()
 
-    // 20 columns: the controls do not fit, so the cell passes.
-    const tiny = { ...CELL.props, maxColumns: 20 }
-    const ui3 = await $.ui.mount({ ...CELL, props: tiny, surface })
-    expect(await ui3.find({ type: 'Client' })).toBeUndefined()
-    expect(await ui3.keepsBeneath()).toBe(true)
+    // At 30 columns, only the buttons.
+    const ui3 = await $.ui.mount({ ...BAND, props: { ...BAND.props, bodyColumns: 30 }, surface })
+    expect(await ui3.find({ type: 'Text' })).toBeUndefined()
+    expect(await ui3.findAll({ type: 'Button' })).toHaveLength(5)
+    expect(await ui3.drawn()).toMatchObject({ props: { justifyContent: 'flex-end' } })
     await ui3.unmount()
   })
 
-  test(`the cell shows while Claude works (${surface})`, async ($, on) => {
+  test(`the band shows while Claude works (${surface})`, async ($, on) => {
     const w = world(on, { value: PLAYING })
     await $.session.start({ cwd: '/', surface, isInteractive: true })
     await w.clock.advance(1000)
 
-    const props = { ...CELL.props, isWorking: true }
-    const ui = await $.ui.mount({ ...CELL, props, surface })
-    expect(await ui.find({ type: 'Client' })).toBeDefined()
+    const ui = await $.ui.mount({ ...BAND, props: { ...BAND.props, isWorking: true }, surface })
+    expect(await ui.find({ key: 'pause' })).toBeDefined()
     await ui.unmount()
   })
 
-  test(`the cell hides when the queue is idle (${surface})`, async ($, on) => {
+  test(`the band hides when the queue is idle (${surface})`, async ($, on) => {
     const status = { value: PLAYING as object }
     const w = world(on, status)
     await $.session.start({ cwd: '/', surface, isInteractive: true })
@@ -190,39 +158,49 @@ for (const surface of ['terminal', 'desktop'] as const) {
     status.value = IDLE
     await w.clock.advance(1000)
 
-    const ui = await $.ui.mount({ ...CELL, surface })
-    expect(await ui.find({ type: 'Client' })).toBeUndefined()
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await ui.find({ key: 'pause' })).toBeUndefined()
     expect(w.lines[w.lines.length - 1]).toBeUndefined()
     await ui.unmount()
   })
 
-  test(`the cell hides when speech is off (${surface})`, async ($, on) => {
+  test(`the band hides when speech is off (${surface})`, async ($, on) => {
     const w = world(on, { value: OFF })
     await $.session.start({ cwd: '/', surface, isInteractive: true })
     await w.clock.advance(1000)
 
-    const ui = await $.ui.mount({ ...CELL, surface })
-    expect(await ui.find({ type: 'Client' })).toBeUndefined()
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await ui.find({ key: 'pause' })).toBeUndefined()
     await ui.unmount()
   })
 
-  test(`the cell shows the status before the poll ran (${surface})`, async ($, on) => {
-    // No session.start: the cell must read the status and start the poll.
+  test(`the band gives way to a survey (${surface})`, async ($, on) => {
+    const w = world(on, { value: PLAYING })
+    await $.session.start({ cwd: '/', surface, isInteractive: true })
+    await w.clock.advance(1000)
+
+    const ui = await $.ui.mount({ ...BAND, props: { ...BAND.props, hasSurvey: true }, surface })
+    expect(await ui.find({ key: 'pause' })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test(`the band shows the status before the poll ran (${surface})`, async ($, on) => {
+    // No session.start: the band must read the status and start the poll.
     const status = { value: PLAYING as object }
     const w = world(on, status)
 
-    const ui = await $.ui.mount({ ...CELL, surface })
-    expect(await ui.find({ type: 'Text', text: '🔊 billing-api', in: 'speak-cell' })).toBeDefined()
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await ui.find({ type: 'Text', text: '🔊 billing-api' })).toBeDefined()
 
-    // The cell started the poll, so a change shows without a new session.start.
+    // The band started the poll, so a change shows without a new session.start.
     status.value = PAUSED
     await w.clock.advance(1000)
-    expect(await ui.find({ type: 'Text', text: '⏸ billing-api', in: 'speak-cell' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⏸ billing-api' })).toBeDefined()
     expect(w.lines[w.lines.length - 1]).toMatch(/^⏸ billing-api · "/)
     await ui.unmount()
   })
 
-  test(`the cell starts the poll again after the timer stopped (${surface})`, async ($, on) => {
+  test(`the band starts the poll again after the timer stopped (${surface})`, async ($, on) => {
     const status = { value: IDLE as object }
     const w = world(on, status)
     await $.session.start({ cwd: '/', surface, isInteractive: true })
@@ -234,10 +212,10 @@ for (const surface of ['terminal', 'desktop'] as const) {
     status.value = PLAYING
     await w.clock.advance(3000)
 
-    // The cell starts a new timer, and its first poll reads the reply.
-    const ui = await $.ui.mount({ ...CELL, surface })
+    // The band starts a new timer, and its first poll reads the reply.
+    const ui = await $.ui.mount({ ...BAND, surface })
     await w.clock.settle()
-    expect(await ui.find({ type: 'Client' })).toBeDefined()
+    expect(await ui.find({ key: 'pause' })).toBeDefined()
     await ui.unmount()
   })
 }
